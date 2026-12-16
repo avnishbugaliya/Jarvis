@@ -1,0 +1,6 @@
+{
+  "name": "Jarvis",
+  "description": "Monochrome voice-first Android assistant powered by Gemini Live, offline Vosk wake word detection, and safety-guarded phone control.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

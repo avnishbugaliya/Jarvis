@@ -1,0 +1,221 @@
+package com.jarvis.assistant.tools
+
+import android.content.Context
+import com.google.gson.JsonObject
+import com.jarvis.assistant.data.JarvisConstants
+import com.jarvis.assistant.data.JarvisPreferences
+import com.jarvis.assistant.service.JarvisAccessibilityService
+import java.util.ArrayDeque
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
+
+data class ToolLogEntry(
+    val timestampMs: Long,
+    val tool: String,
+    val ok: Boolean
+)
+
+class ToolDispatcher(
+    context: Context,
+    private val prefs: JarvisPreferences,
+    private val onVoiceUpdated: (String) -> Unit
+) {
+    private val directTools = DirectTools(context.applicationContext)
+    private val cancelled = AtomicBoolean(false)
+    private val actionLog = ArrayDeque<ToolLogEntry>(MAX_LOG_ENTRIES)
+
+    private var taskStepCount = 0
+    private var lastCallSignature = ""
+    private var repeatCount = 0
+
+    fun resetForSession() {
+        cancelled.set(false)
+        taskStepCount = 0
+        lastCallSignature = ""
+        repeatCount = 0
+    }
+
+    fun cancelActiveTask() {
+        cancelled.set(true)
+    }
+
+    fun getRecentLogs(): List<ToolLogEntry> = synchronized(actionLog) { actionLog.toList() }
+
+    fun dispatch(name: String, args: JsonObject): JsonObject {
+        if (cancelled.get()) {
+            return err("cancelled", "Task cancelled by user.")
+        }
+
+        if (name != "task_done") {
+            taskStepCount += 1
+            if (taskStepCount > STEP_BUDGET) {
+                recordLog(name, false)
+                return err("step_limit", "Reached the 25-step task limit; tell the user where you got to.")
+            }
+
+            val sig = buildCallSignature(name, args)
+            if (sig == lastCallSignature) {
+                repeatCount += 1
+                if (repeatCount >= MAX_REPEATS) {
+                    recordLog(name, false)
+                    return err("stuck", "Same action repeated 3 times without progress; try a different path or stop.")
+                }
+            } else {
+                lastCallSignature = sig
+                repeatCount = 1
+            }
+        }
+
+        val future = CompletableFuture<JsonObject>()
+        val worker = Thread({
+            val res = runCatching { executeInternal(name, args) }
+                .getOrElse { t -> err("tool_error", t.message ?: "Execution failed.") }
+            future.complete(res)
+        }, "JarvisTool-$name")
+        worker.start()
+
+        val result = try {
+            future.get(TOOL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (_: TimeoutException) {
+            err("timeout", "Tool timed out after 5 seconds.")
+        } catch (t: Throwable) {
+            err("tool_error", t.message ?: "Tool interrupted.")
+        }
+
+        if (cancelled.get() && name != "task_done") {
+            recordLog(name, false)
+            return err("cancelled", "Task cancelled by user.")
+        }
+
+        val ok = result.get("ok")?.asBoolean == true
+        recordLog(name, ok)
+        return result
+    }
+
+    private fun executeInternal(name: String, args: JsonObject): JsonObject {
+        return when (name) {
+            "open_app" -> directTools.openApp(args.str("app_name"))
+            "open_url" -> directTools.openUrl(args.str("url"))
+            "media_control" -> directTools.mediaControl(args.str("action"))
+            "set_volume" -> directTools.setVolume(args.intOrNull("percent"), args.strOrNull("direction"))
+            "set_flashlight" -> directTools.setFlashlight(args.bool("on", true))
+            "set_alarm" -> directTools.setAlarm(args.int("hour", 7), args.int("minute", 0), args.strOrNull("label"))
+            "set_timer" -> directTools.setTimer(args.int("seconds", 60), args.strOrNull("label"))
+            "call_contact" -> directTools.callContact(args.str("name"), args.bool("user_confirmed", false))
+            "set_voice" -> handleSetVoice(args.str("name"))
+            "task_done" -> {
+                taskStepCount = 0
+                lastCallSignature = ""
+                repeatCount = 0
+                JsonObject().apply {
+                    addProperty("ok", true)
+                    addProperty("summary", args.str("summary"))
+                }
+            }
+            "inspect_screen", "tap", "type_text", "scroll", "press_key", "wait" -> {
+                val service = JarvisAccessibilityService.instance
+                    ?: return err("accessibility_off", "Phone control is off; ask the user to enable Jarvis accessibility in Settings.")
+                val snap = when (name) {
+                    "inspect_screen" -> service.inspectScreen()
+                    "tap" -> service.tapElement(
+                        number = args.int("number", -1),
+                        label = args.str("label"),
+                        mode = args.strOrNull("mode") ?: "click",
+                        userConfirmed = args.bool("user_confirmed", false)
+                    )
+                    "type_text" -> service.typeText(
+                        number = args.int("number", -1),
+                        label = args.str("label"),
+                        text = args.str("text"),
+                        submit = args.bool("submit", false),
+                        clearFirst = args.bool("clear_first", false)
+                    )
+                    "scroll" -> service.scrollScreen(
+                        direction = args.strOrNull("direction") ?: "down",
+                        amount = args.int("amount", 1)
+                    )
+                    "press_key" -> service.pressNavKey(args.str("key"))
+                    "wait" -> service.waitAndInspect(args.long("ms", 1000L))
+                    else -> return err("unknown_tool", "Unknown screen tool.")
+                }
+                snapshotToJson(snap)
+            }
+            else -> err("unknown_tool", "Unknown tool: $name")
+        }
+    }
+
+    private fun handleSetVoice(name: String): JsonObject {
+        val option = JarvisConstants.isValidVoice(name)
+            ?: return err("invalid_voice", "Choose one of: ${JarvisConstants.AVAILABLE_VOICES.joinToString { it.name }}")
+        prefs.setVoiceName(option.name)
+        onVoiceUpdated(option.name)
+        return JsonObject().apply {
+            addProperty("ok", true)
+            addProperty("voice", option.name)
+        }
+    }
+
+    private fun snapshotToJson(snap: ScreenSnapshot): JsonObject = JsonObject().apply {
+        addProperty("ok", snap.ok)
+        addProperty("screen_changed", snap.screenChanged)
+        addProperty("app", snap.app)
+        addProperty("package", snap.packageName)
+        addProperty("title", snap.title)
+        addProperty("keyboard_open", snap.keyboardOpen)
+        addProperty("loading", snap.loading)
+        addProperty("elements", snap.elementsText)
+        snap.error?.let { addProperty("error", it) }
+        snap.hint?.let { addProperty("hint", it) }
+    }
+
+    private fun buildCallSignature(name: String, args: JsonObject): String {
+        val sanitized = if (name == "type_text") {
+            "${args.int("number", -1)}:${args.str("label")}"
+        } else {
+            args.toString()
+        }
+        return "$name|$sanitized"
+    }
+
+    private fun recordLog(tool: String, ok: Boolean) {
+        synchronized(actionLog) {
+            if (actionLog.size >= MAX_LOG_ENTRIES) {
+                actionLog.removeFirst()
+            }
+            actionLog.addLast(ToolLogEntry(System.currentTimeMillis(), tool, ok))
+        }
+    }
+
+    private fun err(code: String, hint: String) = JsonObject().apply {
+        addProperty("ok", false)
+        addProperty("error", code)
+        addProperty("hint", hint)
+    }
+
+    private fun JsonObject.str(key: String): String =
+        runCatching { get(key)?.asString }.getOrNull().orEmpty()
+
+    private fun JsonObject.strOrNull(key: String): String? =
+        runCatching { if (has(key) && !get(key).isJsonNull) get(key).asString else null }.getOrNull()
+
+    private fun JsonObject.int(key: String, default: Int): Int =
+        runCatching { if (has(key) && !get(key).isJsonNull) get(key).asInt else default }.getOrDefault(default)
+
+    private fun JsonObject.intOrNull(key: String): Int? =
+        runCatching { if (has(key) && !get(key).isJsonNull) get(key).asInt else null }.getOrNull()
+
+    private fun JsonObject.long(key: String, default: Long): Long =
+        runCatching { if (has(key) && !get(key).isJsonNull) get(key).asLong else default }.getOrDefault(default)
+
+    private fun JsonObject.bool(key: String, default: Boolean): Boolean =
+        runCatching { if (has(key) && !get(key).isJsonNull) get(key).asBoolean else default }.getOrDefault(default)
+
+    companion object {
+        private const val STEP_BUDGET = 25
+        private const val MAX_REPEATS = 3
+        private const val TOOL_TIMEOUT_MS = 5000L
+        private const val MAX_LOG_ENTRIES = 50
+    }
+}
