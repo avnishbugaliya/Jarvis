@@ -13,6 +13,9 @@ import com.jarvis.assistant.data.JarvisPreferences
 import com.jarvis.assistant.data.JarvisSettingsState
 import com.jarvis.assistant.live.LiveVoiceSession
 import com.jarvis.assistant.live.VoicePreviewPlayer
+import com.jarvis.assistant.termux.TermuxBridge
+import com.jarvis.assistant.termux.TermuxSessionManager
+import com.jarvis.assistant.termux.TermuxUiState
 import com.jarvis.assistant.tools.ToolDispatcher
 import com.jarvis.assistant.ui.orb.OrbState
 import com.jarvis.assistant.wake.ExtractedUtterance
@@ -40,6 +43,7 @@ data class JarvisUiState(
     val isTaskRunning: Boolean = false,
     val accessibilityEnabled: Boolean = false,
     val settings: JarvisSettingsState = JarvisSettingsState(),
+    val termuxState: TermuxUiState = TermuxUiState(),
     val pinChallengeActive: Boolean = false,
     val pinChallengeHint: String = "voice mismatch — enter pin",
     val isRecordingSample: Boolean = false,
@@ -77,6 +81,7 @@ class JarvisController private constructor(context: Context) {
 
     private val wakeWordEngine = WakeWordEngine(appContext)
     private val sarcasticResponder = SarcasticResponder(appContext)
+    val termuxManager = TermuxSessionManager(appContext, prefs)
     private val toolDispatcher = ToolDispatcher(
         context = appContext,
         prefs = prefs,
@@ -84,13 +89,15 @@ class JarvisController private constructor(context: Context) {
         onFocusBlocked = { cat ->
             FocusAudioPlayer.playIntervention(appContext)
             showTransientError("focus blocked: ${cat.shortLabel}")
-        }
+        },
+        termuxManager = termuxManager
     )
 
     private val _uiState = MutableStateFlow(
         JarvisUiState(
             accessibilityEnabled = JarvisAccessibilityService.isConnected(),
-            settings = prefs.state.value
+            settings = prefs.state.value,
+            termuxState = termuxManager.state.value
         )
     )
     val uiState: StateFlow<JarvisUiState> = _uiState.asStateFlow()
@@ -113,6 +120,11 @@ class JarvisController private constructor(context: Context) {
         scope.launch {
             prefs.state.collect { settings ->
                 _uiState.update { it.copy(settings = settings) }
+            }
+        }
+        scope.launch {
+            termuxManager.state.collect { tState ->
+                _uiState.update { it.copy(termuxState = tState) }
             }
         }
     }
@@ -301,6 +313,47 @@ class JarvisController private constructor(context: Context) {
 
     fun refreshAccessibilityStatus() {
         _uiState.update { it.copy(accessibilityEnabled = JarvisAccessibilityService.isConnected()) }
+        termuxManager.refreshDiagnostics()
+    }
+
+    fun refreshTermuxDiagnostics() {
+        termuxManager.refreshDiagnostics()
+    }
+
+    fun testTermuxConnection() {
+        scope.launch(Dispatchers.IO) {
+            termuxManager.testConnection()
+        }
+    }
+
+    fun submitTermuxCommand(rawInput: String) {
+        scope.launch(Dispatchers.IO) {
+            termuxManager.submitConsoleText(rawInput)
+        }
+    }
+
+    fun confirmTermuxPending() {
+        scope.launch(Dispatchers.IO) {
+            termuxManager.confirmAndExecutePending()
+        }
+    }
+
+    fun dismissTermuxPending() {
+        termuxManager.dismissConfirmation()
+    }
+
+    fun cycleTermuxMode() {
+        termuxManager.cycleModePreference()
+    }
+
+    fun clearTermuxHistory() {
+        termuxManager.clearHistory()
+    }
+
+    fun openTermuxApp() {
+        if (!TermuxBridge.openTermuxApp(appContext)) {
+            showTransientError("termux not installed")
+        }
     }
 
     fun cancelActiveTask() {

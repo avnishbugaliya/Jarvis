@@ -55,6 +55,7 @@ private enum class SettingsSubPage {
     VOICE_PICKER,
     VOICE_AUTH,
     FOCUS_MODE,
+    TERMUX,
     ACCESSIBILITY_EXPLAINER
 }
 
@@ -74,6 +75,14 @@ fun SettingsScreen(
     onTestVoiceMatch: (((String) -> Unit) -> Unit),
     onClearVoiceAuth: () -> Unit,
     onToggleFocusMode: (Boolean) -> Unit,
+    onRefreshTermuxDiagnostics: () -> Unit,
+    onTestTermuxConnection: () -> Unit,
+    onSubmitTermuxCommand: (String) -> Unit,
+    onConfirmTermuxPending: () -> Unit,
+    onDismissTermuxPending: () -> Unit,
+    onCycleTermuxMode: () -> Unit,
+    onClearTermuxHistory: () -> Unit,
+    onOpenTermuxApp: () -> Unit,
     onBack: () -> Unit
 ) {
     var subPage by remember { mutableStateOf(SettingsSubPage.MAIN) }
@@ -97,6 +106,7 @@ fun SettingsScreen(
                     onToggleWakeWord = onToggleWakeWord,
                     onClickVoiceAuth = { subPage = SettingsSubPage.VOICE_AUTH },
                     onClickFocusMode = { subPage = SettingsSubPage.FOCUS_MODE },
+                    onClickTermux = { subPage = SettingsSubPage.TERMUX },
                     onToggleTheme = onToggleTheme,
                     onClickPhoneControl = {
                         if (uiState.accessibilityEnabled) {
@@ -149,6 +159,20 @@ fun SettingsScreen(
                     onBack = { subPage = SettingsSubPage.MAIN }
                 )
             }
+            SettingsSubPage.TERMUX -> {
+                TermuxConsoleView(
+                    state = uiState.termuxState,
+                    onRefreshDiagnostics = onRefreshTermuxDiagnostics,
+                    onTestConnection = onTestTermuxConnection,
+                    onSubmitCommand = onSubmitTermuxCommand,
+                    onConfirmPending = onConfirmTermuxPending,
+                    onDismissPending = onDismissTermuxPending,
+                    onCycleMode = onCycleTermuxMode,
+                    onClearHistory = onClearTermuxHistory,
+                    onOpenTermux = onOpenTermuxApp,
+                    onBack = { subPage = SettingsSubPage.MAIN }
+                )
+            }
             SettingsSubPage.ACCESSIBILITY_EXPLAINER -> {
                 AccessibilityExplainerView(
                     onBack = { subPage = SettingsSubPage.MAIN }
@@ -167,6 +191,7 @@ private fun SettingsMainRows(
     onToggleWakeWord: (Boolean) -> Unit,
     onClickVoiceAuth: () -> Unit,
     onClickFocusMode: () -> Unit,
+    onClickTermux: () -> Unit,
     onToggleTheme: (Boolean) -> Unit,
     onClickPhoneControl: () -> Unit
 ) {
@@ -259,6 +284,14 @@ private fun SettingsMainRows(
                 value = if (settings.focusModeEnabled) "on" else "off",
                 tag = "settings_row_focus_mode",
                 onClick = onClickFocusMode
+            )
+            HorizontalDivider(thickness = hairline, color = colors.divider)
+
+            SettingsRow(
+                label = "termux",
+                value = uiState.termuxState.diagnostics.status.label,
+                tag = "settings_row_termux",
+                onClick = onClickTermux
             )
             HorizontalDivider(thickness = hairline, color = colors.divider)
 

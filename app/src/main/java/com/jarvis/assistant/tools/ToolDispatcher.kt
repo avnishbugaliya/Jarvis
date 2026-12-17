@@ -5,6 +5,9 @@ import com.google.gson.JsonObject
 import com.jarvis.assistant.data.JarvisConstants
 import com.jarvis.assistant.data.JarvisPreferences
 import com.jarvis.assistant.service.JarvisAccessibilityService
+import com.jarvis.assistant.termux.TermuxBridge
+import com.jarvis.assistant.termux.TermuxExecResult
+import com.jarvis.assistant.termux.TermuxSessionManager
 import java.util.ArrayDeque
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
@@ -21,9 +24,11 @@ class ToolDispatcher(
     context: Context,
     private val prefs: JarvisPreferences,
     private val onVoiceUpdated: (String) -> Unit,
-    onFocusBlocked: (FocusBlockCategory) -> Unit = {}
+    onFocusBlocked: (FocusBlockCategory) -> Unit = {},
+    private val termuxManager: TermuxSessionManager = TermuxSessionManager(context.applicationContext, prefs)
 ) {
-    private val directTools = DirectTools(context.applicationContext, prefs, onFocusBlocked)
+    private val appContext = context.applicationContext
+    private val directTools = DirectTools(appContext, prefs, onFocusBlocked)
     private val cancelled = AtomicBoolean(false)
     private val actionLog = ArrayDeque<ToolLogEntry>(MAX_LOG_ENTRIES)
 
@@ -77,10 +82,15 @@ class ToolDispatcher(
         }, "JarvisTool-$name")
         worker.start()
 
+        val timeoutLimit = if (name.startsWith("run_termux") || name == "change_termux_directory") {
+            TERMUX_TOOL_TIMEOUT_MS
+        } else {
+            TOOL_TIMEOUT_MS
+        }
         val result = try {
-            future.get(TOOL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            future.get(timeoutLimit, TimeUnit.MILLISECONDS)
         } catch (_: TimeoutException) {
-            err("timeout", "Tool timed out after 5 seconds.")
+            err("timeout", "Tool timed out after ${timeoutLimit / 1000} seconds.")
         } catch (t: Throwable) {
             err("tool_error", t.message ?: "Tool interrupted.")
         }
@@ -109,6 +119,47 @@ class ToolDispatcher(
             "remove_app_alias" -> directTools.removeAppAlias(args.str("alias"))
             "set_focus_mode" -> directTools.setFocusMode(args.bool("enabled", true))
             "set_voice" -> handleSetVoice(args.str("name"))
+            "run_termux_command" -> handleRunTermux(args)
+            "change_termux_directory" -> termuxResultToJson(
+                termuxManager.changeDirectoryFromVoice(args.str("path")),
+                maxOutputChars = 1500
+            )
+            "open_termux" -> {
+                val installed = TermuxBridge.isTermuxInstalled(appContext)
+                val opened = installed && TermuxBridge.openTermuxApp(appContext)
+                JsonObject().apply {
+                    addProperty("ok", opened)
+                    if (!installed) {
+                        addProperty("error", "not_installed")
+                        addProperty("hint", "Termux (com.termux) is not installed on this device.")
+                    } else if (!opened) {
+                        addProperty("error", "launch_failed")
+                        addProperty("hint", "Could not launch Termux.")
+                    } else {
+                        addProperty("app", "Termux")
+                    }
+                }
+            }
+            "get_termux_last_output" -> {
+                val last = termuxManager.lastResult
+                if (last == null) {
+                    err("no_output", "No Termux command has been executed yet in this session.")
+                } else {
+                    termuxResultToJson(last, maxOutputChars = 6000)
+                }
+            }
+            "diagnose_termux" -> {
+                val diag = termuxManager.refreshDiagnostics()
+                JsonObject().apply {
+                    addProperty("ok", diag.isInstalled && diag.serviceResolved && diag.permissionGranted)
+                    addProperty("installed", diag.isInstalled)
+                    addProperty("service_resolved", diag.serviceResolved)
+                    addProperty("permission_granted", diag.permissionGranted)
+                    addProperty("status", diag.status.name)
+                    addProperty("summary", diag.summary)
+                    addProperty("setup_property", "allow-external-apps=true in ~/.termux/termux.properties")
+                }
+            }
             "task_done" -> {
                 taskStepCount = 0
                 lastCallSignature = ""
@@ -198,11 +249,63 @@ class ToolDispatcher(
         addProperty("hint", hint)
     }
 
+    private fun handleRunTermux(args: JsonObject): JsonObject {
+        val executable = args.str("executable")
+        val arguments = args.strList("arguments")
+        val workdir = args.strOrNull("workdir")
+        val bgPref = args.boolOrNull("background")
+        val confirmed = args.bool("user_confirmed", false)
+
+        val result = termuxManager.executeFromVoiceTool(
+            executable = executable,
+            arguments = arguments,
+            requestedWorkdir = workdir,
+            backgroundPreference = bgPref,
+            userConfirmed = confirmed
+        )
+        return termuxResultToJson(result, maxOutputChars = 2500)
+    }
+
+    private fun termuxResultToJson(res: TermuxExecResult, maxOutputChars: Int): JsonObject = JsonObject().apply {
+        addProperty("ok", res.ok)
+        addProperty("command", res.command)
+        addProperty("workdir", res.workdir)
+        addProperty("background", res.background)
+        res.exitCode?.let { addProperty("exit_code", it) }
+        res.errorCode?.let { addProperty("error_code", it) }
+        addProperty("diagnostic_status", res.diagnosticStatus.name)
+        if (res.stdout.isNotEmpty()) {
+            val trimmedOut = res.stdout.take(maxOutputChars)
+            addProperty("stdout", trimmedOut)
+            if (res.stdout.length > maxOutputChars) {
+                addProperty("stdout_truncated", true)
+            }
+        } else {
+            addProperty("stdout", "")
+        }
+        if (res.stderr.isNotEmpty()) {
+            addProperty("stderr", res.stderr.take(maxOutputChars))
+        }
+        res.errorMessage?.let {
+            addProperty("error", it)
+            if (it == "confirmation_required") {
+                addProperty("requires_confirmation", true)
+            }
+        }
+        res.diagnosticHint?.let { addProperty("hint", it) }
+    }
+
     private fun JsonObject.str(key: String): String =
         runCatching { get(key)?.asString }.getOrNull().orEmpty()
 
     private fun JsonObject.strOrNull(key: String): String? =
         runCatching { if (has(key) && !get(key).isJsonNull) get(key).asString else null }.getOrNull()
+
+    private fun JsonObject.strList(key: String): List<String> {
+        val arr = runCatching { if (has(key) && get(key).isJsonArray) getAsJsonArray(key) else null }.getOrNull()
+            ?: return emptyList()
+        return arr.mapNotNull { el -> runCatching { el.asString }.getOrNull() }
+    }
 
     private fun JsonObject.int(key: String, default: Int): Int =
         runCatching { if (has(key) && !get(key).isJsonNull) get(key).asInt else default }.getOrDefault(default)
@@ -216,10 +319,14 @@ class ToolDispatcher(
     private fun JsonObject.bool(key: String, default: Boolean): Boolean =
         runCatching { if (has(key) && !get(key).isJsonNull) get(key).asBoolean else default }.getOrDefault(default)
 
+    private fun JsonObject.boolOrNull(key: String): Boolean? =
+        runCatching { if (has(key) && !get(key).isJsonNull) get(key).asBoolean else null }.getOrNull()
+
     companion object {
         private const val STEP_BUDGET = 25
         private const val MAX_REPEATS = 3
         private const val TOOL_TIMEOUT_MS = 5000L
+        private const val TERMUX_TOOL_TIMEOUT_MS = 20_000L
         private const val MAX_LOG_ENTRIES = 50
     }
 }

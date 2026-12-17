@@ -128,6 +128,14 @@ class MainActivity : ComponentActivity() {
                                     onTestVoiceMatch = { callback -> controller.testVoiceMatch(callback) },
                                     onClearVoiceAuth = { controller.clearVoiceAuth() },
                                     onToggleFocusMode = { enabled -> controller.setFocusModeEnabled(enabled) },
+                                    onRefreshTermuxDiagnostics = { controller.refreshTermuxDiagnostics() },
+                                    onTestTermuxConnection = { controller.testTermuxConnection() },
+                                    onSubmitTermuxCommand = { cmd -> controller.submitTermuxCommand(cmd) },
+                                    onConfirmTermuxPending = { controller.confirmTermuxPending() },
+                                    onDismissTermuxPending = { controller.dismissTermuxPending() },
+                                    onCycleTermuxMode = { controller.cycleTermuxMode() },
+                                    onClearTermuxHistory = { controller.clearTermuxHistory() },
+                                    onOpenTermuxApp = { controller.openTermuxApp() },
                                     onBack = { currentPage = AppPage.HOME }
                                 )
                             }

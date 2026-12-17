@@ -174,6 +174,31 @@ object ToolSchemas {
         )
         add(
             fn(
+                "run_termux_command",
+                "Execute a validated Linux binary with structured arguments directly inside Termux (auto-chooses background output capture or foreground terminal).",
+                props = obj(
+                    "executable" to prop("string", "Linux binary name or Termux bin path (e.g. ls, pwd, mkdir, pkg, python3, cat, df, free, ps, rm). Never include shell operators."),
+                    "arguments" to arrProp("Ordered list of individual CLI arguments, e.g. [\"-la\", \"projects\"]"),
+                    "workdir" to prop("string", "Optional working directory (e.g. ~, projects, /sdcard/Download); defaults to current Termux working dir"),
+                    "background" to prop("boolean", "Optional: true to capture stdout/stderr silently, false to open interactively in Termux window"),
+                    "user_confirmed" to prop("boolean", "True only after user explicitly confirms a destructive or sensitive command")
+                ),
+                required = listOf("executable")
+            )
+        )
+        add(
+            fn(
+                "change_termux_directory",
+                "Change and remember the active Termux working directory for follow-up commands.",
+                props = obj("path" to prop("string", "Directory path such as ~, .., projects, or /sdcard/Download")),
+                required = listOf("path")
+            )
+        )
+        add(fn("open_termux", "Open the Termux app window in foreground."))
+        add(fn("get_termux_last_output", "Retrieve full real stdout, stderr, exit code, and working directory from the last Termux command."))
+        add(fn("diagnose_termux", "Check Termux installation, RUN_COMMAND permission, and allow-external-apps connection status."))
+        add(
+            fn(
                 "task_done",
                 "Mark a phone control task as finished once verified on screen.",
                 props = obj("summary" to prop("string", "Short plain-English summary of what was completed")),
@@ -208,5 +233,13 @@ object ToolSchemas {
     private fun prop(type: String, description: String): JsonObject = JsonObject().apply {
         addProperty("type", type.uppercase())
         addProperty("description", description)
+    }
+
+    private fun arrProp(description: String): JsonObject = JsonObject().apply {
+        addProperty("type", "ARRAY")
+        addProperty("description", description)
+        add("items", JsonObject().apply {
+            addProperty("type", "STRING")
+        })
     }
 }
