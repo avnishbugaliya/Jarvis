@@ -431,6 +431,441 @@ fun AccessibilityExplainerView(
 }
 
 @Composable
+fun VoiceAuthView(
+    settings: com.jarvis.assistant.data.JarvisSettingsState,
+    isRecordingSample: Boolean,
+    enrollingLevel: Float,
+    onToggleVoiceAuth: (Boolean) -> Unit,
+    onCaptureSample: (((FloatArray?) -> Unit) -> Unit),
+    onCompleteEnrollment: (List<FloatArray>, String?) -> Boolean,
+    onClearVoiceAuth: () -> Unit,
+    onBack: () -> Unit
+) {
+    BackHandler(onBack = onBack)
+
+    val colors = JarvisTheme.colors
+    val hairline = with(LocalDensity.current) { 1.toDp() }
+
+    var capturedSamples by remember { mutableStateOf<List<FloatArray>>(emptyList()) }
+    var pinInput by remember { mutableStateOf("") }
+    var statusMessage by remember { mutableStateOf<String?>(null) }
+
+    val requiredCount = JarvisConstants.REQUIRED_VOICE_SAMPLES
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.background)
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .padding(horizontal = 24.dp, vertical = 16.dp)
+            .widthIn(max = 600.dp)
+            .verticalScroll(rememberScrollState())
+    ) {
+        SettingsSubHeader(title = "voice auth", onBack = onBack)
+        Spacer(modifier = Modifier.height(24.dp))
+
+        if (settings.voiceEnrolledCount > 0) {
+            HorizontalDivider(thickness = hairline, color = colors.divider)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .clickable { onToggleVoiceAuth(!settings.voiceAuthEnabled) }
+                    .padding(vertical = 20.dp)
+                    .testTag("voice_auth_toggle"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "owner voice lock",
+                    style = TextStyle(
+                        fontFamily = FontFamily.SansSerif,
+                        fontWeight = FontWeight.Light,
+                        fontSize = 17.sp,
+                        color = colors.primary
+                    )
+                )
+                Text(
+                    text = if (settings.voiceAuthEnabled) "on" else "off",
+                    style = StatusMonoStyle,
+                    color = colors.secondary
+                )
+            }
+            HorizontalDivider(thickness = hairline, color = colors.divider)
+            Spacer(modifier = Modifier.height(24.dp))
+        }
+
+        Text(
+            text = "enroll voiceprint ($requiredCount samples)",
+            style = StatusMonoStyle,
+            color = colors.secondary
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        Text(
+            text = "Tap record and say \"Hey Jarvis\" naturally each time. Only your enrolled voice wakes Jarvis; noisy rooms fall back to your 4-digit PIN.",
+            style = TextStyle(
+                fontFamily = FontFamily.SansSerif,
+                fontWeight = FontWeight.Light,
+                fontSize = 15.sp,
+                lineHeight = 22.sp,
+                color = colors.primary
+            )
+        )
+        Spacer(modifier = Modifier.height(20.dp))
+
+        // Sample progress bar (1 px monochrome segments)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            for (idx in 0 until requiredCount) {
+                val filled = idx < capturedSamples.size
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(3.dp)
+                        .background(if (filled) colors.primary else colors.divider)
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(12.dp))
+
+        Text(
+            text = if (isRecordingSample) {
+                "listening..."
+            } else {
+                "captured ${capturedSamples.size} / $requiredCount"
+            },
+            style = StatusMonoStyle,
+            color = colors.secondary,
+            modifier = Modifier.testTag("voice_auth_progress")
+        )
+
+        if (isRecordingSample) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(2.dp)
+                    .background(colors.divider)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(enrollingLevel.coerceIn(0.05f, 1f))
+                        .height(2.dp)
+                        .background(colors.primary)
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+        HorizontalDivider(thickness = hairline, color = colors.divider)
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .minimumInteractiveComponentSize()
+                .clickable(enabled = !isRecordingSample && capturedSamples.size < requiredCount) {
+                    statusMessage = null
+                    onCaptureSample { embedding ->
+                        if (embedding == null) {
+                            statusMessage = "too quiet — speak 'hey jarvis' clearly"
+                        } else {
+                            capturedSamples = capturedSamples + embedding
+                            statusMessage = if (capturedSamples.size >= requiredCount) {
+                                "samples ready — set pin and save"
+                            } else {
+                                "sample ${capturedSamples.size} recorded"
+                            }
+                        }
+                    }
+                }
+                .padding(vertical = 18.dp)
+                .testTag("voice_auth_record"),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = when {
+                    isRecordingSample -> "recording..."
+                    capturedSamples.size >= requiredCount -> "all $requiredCount samples captured"
+                    else -> "record sample ${capturedSamples.size + 1}"
+                },
+                style = StatusMonoStyle,
+                color = if (capturedSamples.size >= requiredCount) colors.secondary else colors.primary
+            )
+            Text(
+                text = if (isRecordingSample) "wait" else "mic",
+                style = StatusMonoStyle,
+                color = colors.secondary
+            )
+        }
+        HorizontalDivider(thickness = hairline, color = colors.divider)
+
+        Spacer(modifier = Modifier.height(28.dp))
+        Text(
+            text = if (settings.hasFallbackPin) "fallback 4-digit pin (set)" else "fallback 4-digit pin",
+            style = StatusMonoStyle,
+            color = colors.secondary
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 12.dp)
+        ) {
+            if (pinInput.isEmpty()) {
+                Text(
+                    text = if (settings.hasFallbackPin) "enter new 4-digit pin (optional)" else "enter 4-digit pin",
+                    style = TextStyle(
+                        fontFamily = FontFamily.SansSerif,
+                        fontWeight = FontWeight.Light,
+                        fontSize = 15.sp,
+                        color = colors.secondary
+                    )
+                )
+            }
+            BasicTextField(
+                value = pinInput,
+                onValueChange = { raw ->
+                    pinInput = raw.filter { it.isDigit() }.take(4)
+                    statusMessage = null
+                },
+                singleLine = true,
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                    keyboardType = androidx.compose.ui.text.input.KeyboardType.NumberPassword
+                ),
+                cursorBrush = SolidColor(colors.primary),
+                textStyle = TextStyle(
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Normal,
+                    fontSize = 16.sp,
+                    letterSpacing = 6.sp,
+                    color = colors.primary
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("voice_auth_pin_input")
+            )
+        }
+        HorizontalDivider(thickness = hairline, color = colors.divider)
+
+        if (statusMessage != null) {
+            Spacer(modifier = Modifier.height(14.dp))
+            Text(
+                text = statusMessage!!,
+                style = StatusMonoStyle,
+                color = colors.primary,
+                modifier = Modifier.testTag("voice_auth_status")
+            )
+        }
+
+        Spacer(modifier = Modifier.height(28.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            MonoActionText(
+                label = "reset",
+                tag = "voice_auth_reset",
+                color = colors.secondary,
+                onClick = {
+                    capturedSamples = emptyList()
+                    pinInput = ""
+                    onClearVoiceAuth()
+                    statusMessage = "voiceprint cleared"
+                }
+            )
+            MonoActionText(
+                label = "save voiceprint",
+                tag = "voice_auth_save",
+                color = colors.primary,
+                onClick = {
+                    if (capturedSamples.size < requiredCount) {
+                        statusMessage = "record all $requiredCount samples first"
+                        return@MonoActionText
+                    }
+                    val pinToSave = pinInput.takeIf { it.isNotEmpty() }
+                    if (!settings.hasFallbackPin && (pinToSave == null || pinToSave.length != 4)) {
+                        statusMessage = "enter a 4-digit fallback pin"
+                        return@MonoActionText
+                    }
+                    if (pinToSave != null && pinToSave.length != 4) {
+                        statusMessage = "pin must be 4 digits"
+                        return@MonoActionText
+                    }
+                    val ok = onCompleteEnrollment(capturedSamples, pinToSave)
+                    if (ok) {
+                        pinInput = ""
+                        statusMessage = "voice lock enabled"
+                    } else {
+                        statusMessage = "enrollment failed"
+                    }
+                }
+            )
+        }
+    }
+}
+
+@Composable
+fun FocusModeView(
+    focusModeEnabled: Boolean,
+    accessibilityEnabled: Boolean,
+    onToggleFocusMode: (Boolean) -> Unit,
+    onOpenAccessibilityExplainer: () -> Unit,
+    onBack: () -> Unit
+) {
+    BackHandler {
+        com.jarvis.assistant.audio.FocusAudioPlayer.stop()
+        onBack()
+    }
+
+    val colors = JarvisTheme.colors
+    val hairline = with(LocalDensity.current) { 1.toDp() }
+    val context = LocalContext.current
+    var previewIndex by remember { mutableStateOf(0) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.background)
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .padding(horizontal = 24.dp, vertical = 16.dp)
+            .widthIn(max = 600.dp)
+            .verticalScroll(rememberScrollState())
+    ) {
+        SettingsSubHeader(
+            title = "focus mode",
+            onBack = {
+                com.jarvis.assistant.audio.FocusAudioPlayer.stop()
+                onBack()
+            }
+        )
+        Spacer(modifier = Modifier.height(24.dp))
+
+        HorizontalDivider(thickness = hairline, color = colors.divider)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .minimumInteractiveComponentSize()
+                .clickable { onToggleFocusMode(!focusModeEnabled) }
+                .padding(vertical = 20.dp)
+                .testTag("focus_mode_toggle"),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "strict focus lock",
+                style = TextStyle(
+                    fontFamily = FontFamily.SansSerif,
+                    fontWeight = FontWeight.Light,
+                    fontSize = 17.sp,
+                    color = colors.primary
+                )
+            )
+            Text(
+                text = if (focusModeEnabled) "on" else "off",
+                style = StatusMonoStyle,
+                color = colors.secondary
+            )
+        }
+        HorizontalDivider(thickness = hairline, color = colors.divider)
+
+        Spacer(modifier = Modifier.height(24.dp))
+        Text(
+            text = "automatically exits to home and plays your motivation audio when opened",
+            style = TextStyle(
+                fontFamily = FontFamily.SansSerif,
+                fontWeight = FontWeight.Light,
+                fontSize = 15.sp,
+                lineHeight = 22.sp,
+                color = colors.primary
+            )
+        )
+        Spacer(modifier = Modifier.height(20.dp))
+
+        val shields = listOf(
+            "instagram" to "app & web blocked",
+            "adult content" to "porn sites & searches blocked",
+            "games" to "all installed games blocked",
+            "youtube shorts" to "shorts feed blocked (videos ok)"
+        )
+        shields.forEach { (name, detail) ->
+            HorizontalDivider(thickness = hairline, color = colors.divider)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = name,
+                    style = TextStyle(
+                        fontFamily = FontFamily.SansSerif,
+                        fontWeight = FontWeight.Light,
+                        fontSize = 16.sp,
+                        color = colors.primary
+                    )
+                )
+                Text(
+                    text = detail,
+                    style = StatusMonoStyle,
+                    color = colors.secondary
+                )
+            }
+        }
+        HorizontalDivider(thickness = hairline, color = colors.divider)
+
+        Spacer(modifier = Modifier.height(24.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .minimumInteractiveComponentSize()
+                .clickable {
+                    com.jarvis.assistant.audio.FocusAudioPlayer.playPreviewClip(context, previewIndex)
+                    previewIndex = (previewIndex + 1) % 9
+                }
+                .padding(vertical = 16.dp)
+                .testTag("focus_audio_preview"),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "preview next video audio",
+                style = StatusMonoStyle,
+                color = colors.primary
+            )
+            Text(
+                text = "play ${previewIndex + 1}/9",
+                style = StatusMonoStyle,
+                color = colors.secondary
+            )
+        }
+        HorizontalDivider(thickness = hairline, color = colors.divider)
+
+        if (!accessibilityEnabled) {
+            Spacer(modifier = Modifier.height(24.dp))
+            Text(
+                text = "phone control is off — enable accessibility to enforce blocking when you open apps manually",
+                style = StatusMonoStyle,
+                color = colors.secondary
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            MonoActionText(
+                label = "enable phone control",
+                tag = "focus_enable_accessibility",
+                color = colors.primary,
+                onClick = onOpenAccessibilityExplainer
+            )
+        }
+    }
+}
+
+@Composable
 internal fun SettingsSubHeader(
     title: String,
     onBack: () -> Unit

@@ -147,6 +147,33 @@ object ToolSchemas {
         )
         add(
             fn(
+                "set_app_alias",
+                "Save a custom spoken word or nickname for an installed app (e.g., alias 'mochy' -> target_app 'Spotify').",
+                props = obj(
+                    "alias" to prop("string", "Custom spoken word or nickname"),
+                    "target_app" to prop("string", "Installed app display name")
+                ),
+                required = listOf("alias", "target_app")
+            )
+        )
+        add(
+            fn(
+                "remove_app_alias",
+                "Remove a previously saved custom app word or nickname.",
+                props = obj("alias" to prop("string", "Custom word to remove")),
+                required = listOf("alias")
+            )
+        )
+        add(
+            fn(
+                "set_focus_mode",
+                "Enable or disable Focus Mode (which blocks Instagram, adult content, games, and YouTube Shorts).",
+                props = obj("enabled" to prop("boolean", "True to enable Focus Mode, false to disable")),
+                required = listOf("enabled")
+            )
+        )
+        add(
+            fn(
                 "task_done",
                 "Mark a phone control task as finished once verified on screen.",
                 props = obj("summary" to prop("string", "Short plain-English summary of what was completed")),

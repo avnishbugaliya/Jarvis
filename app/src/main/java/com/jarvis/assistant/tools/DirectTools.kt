@@ -9,56 +9,199 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
 import android.provider.AlarmClock
 import android.provider.ContactsContract
 import android.view.KeyEvent
 import com.google.gson.JsonObject
+import com.jarvis.assistant.data.JarvisPreferences
+import com.jarvis.assistant.service.JarvisAccessibilityService
 
-class DirectTools(private val context: Context) {
+class DirectTools(
+    private val context: Context,
+    private val prefs: JarvisPreferences,
+    private val onFocusBlocked: (FocusBlockCategory) -> Unit = {}
+) {
 
     private val calledContacts = HashSet<String>()
 
     fun openApp(appName: String): JsonObject {
-        val query = appName.trim()
-        if (query.isEmpty()) return err("invalid_args", "Missing app_name.")
-        if (BlockedApps.isBlockedPackageOrName(query)) {
+        val rawQuery = appName.trim()
+        if (rawQuery.isEmpty()) return err("invalid_args", "Missing app_name.")
+        if (BlockedApps.isBlockedPackageOrName(rawQuery)) {
             return err("blocked_app", "Banking, payment, wallet, authenticator, and password apps are blocked.")
         }
 
+        val resolvedTarget = prefs.resolveAppAlias(rawQuery)
+            ?: COMMON_SHORT_NAMES[normalizeCompact(rawQuery)]
+            ?: rawQuery
+
+        if (BlockedApps.isBlockedPackageOrName(resolvedTarget)) {
+            return err("blocked_app", "Banking, payment, wallet, authenticator, and password apps are blocked.")
+        }
+
+        if (prefs.isFocusModeEnabled()) {
+            FocusGuard.checkAppOrName(context, rawQuery)?.let { cat ->
+                onFocusBlocked(cat)
+                return err("focus_blocked", cat.hintMessage)
+            }
+            FocusGuard.checkAppOrName(context, resolvedTarget)?.let { cat ->
+                onFocusBlocked(cat)
+                return err("focus_blocked", cat.hintMessage)
+            }
+        }
+
+        val pm = context.packageManager
+        val match = findLauncherApp(resolvedTarget)
+            ?: return err("app_not_found", "Could not find installed app \"$resolvedTarget\".")
+
+        val pkg = match.activityInfo.packageName
+        if (BlockedApps.isBlockedPackageOrName(pkg)) {
+            return err("blocked_app", "That app is blocked for safety.")
+        }
+        if (prefs.isFocusModeEnabled()) {
+            FocusGuard.checkAppOrName(context, pkg)?.let { cat ->
+                onFocusBlocked(cat)
+                return err("focus_blocked", cat.hintMessage)
+            }
+        }
+
+        val launch = pm.getLaunchIntentForPackage(pkg)?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+        } ?: return err("launch_failed", "Could not launch $resolvedTarget.")
+
+        val launched = runCatching {
+            context.startActivity(launch)
+            true
+        }.getOrElse {
+            val fallback = pm.getLaunchIntentForPackage(pkg)?.apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            } ?: return err("launch_failed", "Could not launch $resolvedTarget.")
+            runCatching {
+                context.startActivity(fallback)
+                true
+            }.getOrDefault(false)
+        }
+
+        if (!launched) {
+            return err("launch_failed", "Could not launch $resolvedTarget.")
+        }
+
+        // Wait briefly for the target package window to enter the foreground so a subsequent
+        // inspect_screen call sees the opened app rather than the previous screen.
+        val service = JarvisAccessibilityService.instance
+        var confirmed = false
+        if (service != null) {
+            val deadline = System.currentTimeMillis() + 950L
+            while (System.currentTimeMillis() < deadline) {
+                if (service.currentForegroundPackage().equals(pkg, ignoreCase = true)) {
+                    confirmed = true
+                    Thread.sleep(160L)
+                    break
+                }
+                Thread.sleep(70L)
+            }
+        } else {
+            Thread.sleep(250L)
+        }
+
+        return ok().apply {
+            addProperty("app", match.loadLabel(pm).toString())
+            addProperty("package", pkg)
+            addProperty("foreground_confirmed", confirmed)
+        }
+    }
+
+    fun setFocusMode(enabled: Boolean): JsonObject {
+        prefs.setFocusModeEnabled(enabled)
+        return ok().apply {
+            addProperty("focus_mode", enabled)
+        }
+    }
+
+    fun setAppAlias(alias: String, targetApp: String): JsonObject {
+        val cleanAlias = alias.trim()
+        val cleanTarget = targetApp.trim()
+        if (cleanAlias.isEmpty() || cleanTarget.isEmpty()) {
+            return err("invalid_args", "Provide both alias and target_app.")
+        }
+        if (BlockedApps.isBlockedPackageOrName(cleanAlias) || BlockedApps.isBlockedPackageOrName(cleanTarget)) {
+            return err("blocked_app", "Cannot create aliases for blocked banking, payment, wallet, or password apps.")
+        }
+
+        val pm = context.packageManager
+        val matched = findLauncherApp(cleanTarget)
+            ?: return err("app_not_found", "Could not find installed app \"$cleanTarget\" to bind alias \"$cleanAlias\".")
+
+        val pkg = matched.activityInfo.packageName
+        if (BlockedApps.isBlockedPackageOrName(pkg)) {
+            return err("blocked_app", "That app is blocked for safety.")
+        }
+
+        val displayName = matched.loadLabel(pm).toString().trim()
+        prefs.setAppAlias(cleanAlias, displayName)
+        return ok().apply {
+            addProperty("alias", cleanAlias.lowercase())
+            addProperty("target_app", displayName)
+        }
+    }
+
+    fun removeAppAlias(alias: String): JsonObject {
+        val cleanAlias = alias.trim()
+        if (cleanAlias.isEmpty()) return err("invalid_args", "Provide alias to remove.")
+        val removed = prefs.removeAppAlias(cleanAlias)
+        return if (removed) {
+            ok().apply { addProperty("removed", cleanAlias.lowercase()) }
+        } else {
+            err("alias_not_found", "No saved custom word found for \"$cleanAlias\".")
+        }
+    }
+
+    private fun findLauncherApp(query: String): android.content.pm.ResolveInfo? {
         val pm = context.packageManager
         val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val apps = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+        val apps = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.queryIntentActivities(mainIntent, PackageManager.ResolveInfoFlags.of(0))
         } else {
             @Suppress("DEPRECATION")
             pm.queryIntentActivities(mainIntent, 0)
         }
 
-        val normQuery = query.lowercase()
-        val match = apps.firstOrNull {
-            it.loadLabel(pm).toString().trim().equals(normQuery, ignoreCase = true)
-        } ?: apps.firstOrNull {
-            it.loadLabel(pm).toString().trim().lowercase().startsWith(normQuery)
-        } ?: apps.firstOrNull {
-            it.loadLabel(pm).toString().trim().lowercase().contains(normQuery) ||
-                it.activityInfo.packageName.lowercase().contains(normQuery)
-        } ?: return err("app_not_found", "Could not find installed app \"$query\".")
+        val normQuery = normalizeWords(query)
+        val compactQuery = normalizeCompact(query)
+        if (normQuery.isEmpty() && compactQuery.isEmpty()) return null
 
-        val pkg = match.activityInfo.packageName
-        if (BlockedApps.isBlockedPackageOrName(pkg)) {
-            return err("blocked_app", "That app is blocked for safety.")
+        val labeled = apps.map { info ->
+            val rawLabel = info.loadLabel(pm).toString()
+            Triple(info, normalizeWords(rawLabel), normalizeCompact(rawLabel))
         }
 
-        val launch = pm.getLaunchIntentForPackage(pkg)?.apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        } ?: return err("launch_failed", "Could not launch $query.")
-
-        context.startActivity(launch)
-        return ok().apply {
-            addProperty("app", match.loadLabel(pm).toString())
-            addProperty("package", pkg)
-        }
+        return labeled.firstOrNull { (_, w, _) -> w == normQuery }?.first
+            ?: labeled.firstOrNull { (_, _, c) -> c == compactQuery }?.first
+            ?: labeled.firstOrNull { (info, _, _) -> info.activityInfo.packageName.equals(query.trim(), ignoreCase = true) }?.first
+            ?: labeled.firstOrNull { (_, w, _) -> w.startsWith(normQuery) }?.first
+            ?: labeled.firstOrNull { (_, _, c) -> c.startsWith(compactQuery) }?.first
+            ?: labeled.firstOrNull { (_, w, _) ->
+                w.split(' ').any { word -> word == normQuery }
+            }?.first
+            ?: labeled.firstOrNull { (_, w, c) ->
+                w.contains(normQuery) || c.contains(compactQuery)
+            }?.first
+            ?: labeled.firstOrNull { (info, _, _) ->
+                val pkgTail = info.activityInfo.packageName.substringAfterLast('.').lowercase()
+                pkgTail == compactQuery || info.activityInfo.packageName.lowercase().contains(compactQuery)
+            }?.first
     }
+
+    private fun normalizeWords(raw: String): String =
+        raw.replace('\u00A0', ' ')
+            .lowercase()
+            .replace(Regex("[^a-z0-9\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+    private fun normalizeCompact(raw: String): String =
+        raw.lowercase().filter { it.isLetterOrDigit() }
 
     fun openUrl(url: String): JsonObject {
         val trimmed = url.trim()
@@ -70,11 +213,18 @@ class DirectTools(private val context: Context) {
         if (BlockedApps.isBlockedPackageOrName(uri.host)) {
             return err("blocked_app", "Financial or credential sites are blocked.")
         }
+        if (prefs.isFocusModeEnabled()) {
+            FocusGuard.checkUrl(trimmed)?.let { cat ->
+                onFocusBlocked(cat)
+                return err("focus_blocked", cat.hintMessage)
+            }
+        }
         val intent = Intent(Intent.ACTION_VIEW, uri).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return runCatching {
             context.startActivity(intent)
+            Thread.sleep(220L)
             ok().apply { addProperty("url", trimmed) }
         }.getOrElse {
             err("open_url_failed", "Could not open URL.")
@@ -253,5 +403,18 @@ class DirectTools(private val context: Context) {
         addProperty("ok", false)
         addProperty("error", code)
         addProperty("hint", hint)
+    }
+
+    companion object {
+        private val COMMON_SHORT_NAMES = mapOf(
+            "ig" to "Instagram",
+            "insta" to "Instagram",
+            "yt" to "YouTube",
+            "wa" to "WhatsApp",
+            "fb" to "Facebook",
+            "tg" to "Telegram",
+            "gm" to "Gmail",
+            "playstore" to "Google Play Store"
+        )
     }
 }

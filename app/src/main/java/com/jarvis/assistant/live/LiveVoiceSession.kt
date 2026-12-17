@@ -23,6 +23,7 @@ class LiveVoiceSession(
     private val context: Context,
     private val prefs: JarvisPreferences,
     private val toolDispatcher: ToolDispatcher,
+    private val wakePhrase: String = "Hey Jarvis",
     private val onStateChange: (OrbState) -> Unit,
     private val onAudioLevel: (Float) -> Unit,
     private val onTransientError: (String) -> Unit,
@@ -40,6 +41,7 @@ class LiveVoiceSession(
     private val client = GeminiLiveClient()
 
     private val ended = AtomicBoolean(false)
+    private val setupCompleted = AtomicBoolean(false)
     private val lastActivityMs = AtomicLong(System.currentTimeMillis())
 
     @Volatile
@@ -50,6 +52,8 @@ class LiveVoiceSession(
     private var pendingVoiceSwitch: String? = null
     @Volatile
     private var toolRunning = false
+    @Volatile
+    private var sentWakeGreeting = false
 
     private var silenceWatchdogJob: Job? = null
 
@@ -61,6 +65,8 @@ class LiveVoiceSession(
         }
 
         ended.set(false)
+        setupCompleted.set(false)
+        sentWakeGreeting = false
         reconnectAttempts = 0
         lastActivityMs.set(System.currentTimeMillis())
         toolDispatcher.resetForSession()
@@ -73,13 +79,16 @@ class LiveVoiceSession(
             muteFirstMs = 180L,
             onChunk = { pcm, level ->
                 if (ended.get()) return@start
-                if (level > 0.06f) {
+                if (level > 0.015f) {
                     lastActivityMs.set(System.currentTimeMillis())
                 }
                 if (currentOrbState == OrbState.LISTENING) {
                     onAudioLevel(level)
                 }
-                client.sendPcmChunk(pcm)
+                // Wait for setupComplete before streaming realtimeInput audio frames.
+                if (setupCompleted.get()) {
+                    client.sendPcmChunk(pcm)
+                }
             },
             onError = { err ->
                 if (!ended.get()) {
@@ -107,6 +116,7 @@ class LiveVoiceSession(
 
     fun stop() {
         if (!ended.compareAndSet(false, true)) return
+        setupCompleted.set(false)
         silenceWatchdogJob?.cancel()
         cleanupResources()
         onAudioLevel(0f)
@@ -118,7 +128,13 @@ class LiveVoiceSession(
 
     private fun connectSocket(apiKey: String, voiceName: String) {
         if (ended.get()) return
-        val systemPrompt = PromptBuilder.build(userName = null, language = "auto")
+        setupCompleted.set(false)
+        val systemPrompt = PromptBuilder.build(
+            userName = null,
+            language = "auto",
+            appAliases = prefs.getAppAliases(),
+            focusModeEnabled = prefs.isFocusModeEnabled()
+        )
         client.connect(
             apiKey = apiKey,
             voiceName = voiceName,
@@ -126,8 +142,15 @@ class LiveVoiceSession(
             includeTools = true,
             listener = object : GeminiLiveListener {
                 override fun onSetupComplete() {
+                    if (ended.get()) return
+                    setupCompleted.set(true)
                     lastActivityMs.set(System.currentTimeMillis())
                     setOrb(OrbState.LISTENING)
+                    if (!sentWakeGreeting) {
+                        sentWakeGreeting = true
+                        // Send the detected wake phrase once so Jarvis greets immediately if the user paused.
+                        client.sendUserTextTurn(wakePhrase)
+                    }
                 }
 
                 override fun onAudioChunk(pcm24k: ByteArray) {
@@ -153,6 +176,7 @@ class LiveVoiceSession(
                         pendingVoiceSwitch = null
                         scope.launch {
                             pcmPlayer.awaitDrain(4500)
+                            lastActivityMs.set(System.currentTimeMillis())
                             if (!ended.get()) {
                                 reconnectWithVoice(switchVoice)
                             }
@@ -160,6 +184,7 @@ class LiveVoiceSession(
                     } else {
                         scope.launch {
                             pcmPlayer.awaitDrain(3000)
+                            lastActivityMs.set(System.currentTimeMillis())
                             if (!ended.get() && currentOrbState == OrbState.SPEAKING) {
                                 setOrb(OrbState.LISTENING)
                             }
@@ -233,12 +258,14 @@ class LiveVoiceSession(
             return
         }
         reconnectAttempts += 1
+        setupCompleted.set(false)
         client.disconnect()
         connectSocket(prefs.getApiKey(), prefs.getVoiceName())
     }
 
     private fun reconnectWithVoice(newVoice: String) {
         if (ended.get()) return
+        setupCompleted.set(false)
         client.disconnect()
         connectSocket(prefs.getApiKey(), newVoice)
     }

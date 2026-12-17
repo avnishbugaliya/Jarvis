@@ -21,22 +21,31 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.jarvis.assistant.service.JarvisUiState
 import com.jarvis.assistant.ui.orb.JarvisOrb
 import com.jarvis.assistant.ui.orb.OrbState
@@ -51,7 +60,9 @@ fun HomeScreen(
     onLongPressStatus: () -> Unit,
     onSelectDebugState: (OrbState?) -> Unit,
     onDebugAudioChange: (Float) -> Unit,
-    onToggleDebugPulse: () -> Unit
+    onToggleDebugPulse: () -> Unit,
+    onSubmitPin: (String) -> Boolean,
+    onCancelPin: () -> Unit
 ) {
     val colors = JarvisTheme.colors
     val hairline = with(LocalDensity.current) { 1.toDp() }
@@ -142,6 +153,137 @@ fun HomeScreen(
                     onAudioChange = onDebugAudioChange,
                     onTogglePulse = onToggleDebugPulse
                 )
+            }
+        }
+
+        AnimatedVisibility(
+            visible = uiState.pinChallengeActive,
+            enter = fadeIn(tween(220)),
+            exit = fadeOut(tween(180))
+        ) {
+            PinChallengeOverlay(
+                hint = uiState.pinChallengeHint,
+                onSubmitPin = onSubmitPin,
+                onCancel = onCancelPin
+            )
+        }
+    }
+}
+
+@Composable
+private fun PinChallengeOverlay(
+    hint: String,
+    onSubmitPin: (String) -> Boolean,
+    onCancel: () -> Unit
+) {
+    val colors = JarvisTheme.colors
+    val hairline = with(LocalDensity.current) { 1.toDp() }
+    var entered by remember { mutableStateOf("") }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.background.copy(alpha = 0.97f))
+            .testTag("pin_challenge_overlay"),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(max = 320.dp)
+                .fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = hint,
+                style = StatusMonoStyle,
+                color = colors.secondary,
+                textAlign = TextAlign.Center
+            )
+
+            Spacer(modifier = Modifier.height(28.dp))
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(20.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                for (i in 0 until 4) {
+                    val filled = i < entered.length
+                    Box(
+                        modifier = Modifier
+                            .size(12.dp)
+                            .background(
+                                color = if (filled) colors.primary else colors.divider,
+                                shape = CircleShape
+                            )
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(32.dp))
+            HorizontalDivider(thickness = hairline, color = colors.divider)
+            Spacer(modifier = Modifier.height(16.dp))
+
+            val rows = listOf(
+                listOf("1", "2", "3"),
+                listOf("4", "5", "6"),
+                listOf("7", "8", "9"),
+                listOf("cancel", "0", "del")
+            )
+
+            rows.forEach { row ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly
+                ) {
+                    row.forEach { key ->
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .width(84.dp)
+                                .clickable(role = Role.Button) {
+                                    when (key) {
+                                        "cancel" -> {
+                                            entered = ""
+                                            onCancel()
+                                        }
+                                        "del" -> {
+                                            if (entered.isNotEmpty()) {
+                                                entered = entered.dropLast(1)
+                                            }
+                                        }
+                                        else -> {
+                                            if (entered.length < 4) {
+                                                val next = entered + key
+                                                if (next.length == 4) {
+                                                    val ok = onSubmitPin(next)
+                                                    entered = if (ok) "" else ""
+                                                } else {
+                                                    entered = next
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(vertical = 16.dp)
+                                .testTag("pin_key_$key"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = key,
+                                style = if (key.length == 1) {
+                                    TextStyle(
+                                        fontFamily = FontFamily.SansSerif,
+                                        fontWeight = FontWeight.Light,
+                                        fontSize = 24.sp,
+                                        color = colors.primary
+                                    )
+                                } else {
+                                    StatusMonoStyle.copy(color = colors.secondary)
+                                }
+                            )
+                        }
+                    }
+                }
             }
         }
     }

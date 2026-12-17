@@ -23,6 +23,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -51,6 +53,8 @@ private enum class SettingsSubPage {
     MAIN,
     API_KEY,
     VOICE_PICKER,
+    VOICE_AUTH,
+    FOCUS_MODE,
     ACCESSIBILITY_EXPLAINER
 }
 
@@ -63,6 +67,11 @@ fun SettingsScreen(
     onSelectVoice: (String) -> Unit,
     onToggleWakeWord: (Boolean) -> Unit,
     onToggleTheme: (Boolean) -> Unit,
+    onToggleVoiceAuth: (Boolean) -> Unit,
+    onCaptureVoiceSample: (((FloatArray?) -> Unit) -> Unit),
+    onCompleteVoiceEnrollment: (List<FloatArray>, String?) -> Boolean,
+    onClearVoiceAuth: () -> Unit,
+    onToggleFocusMode: (Boolean) -> Unit,
     onBack: () -> Unit
 ) {
     var subPage by remember { mutableStateOf(SettingsSubPage.MAIN) }
@@ -84,6 +93,8 @@ fun SettingsScreen(
                     onClickApiKey = { subPage = SettingsSubPage.API_KEY },
                     onClickVoice = { subPage = SettingsSubPage.VOICE_PICKER },
                     onToggleWakeWord = onToggleWakeWord,
+                    onClickVoiceAuth = { subPage = SettingsSubPage.VOICE_AUTH },
+                    onClickFocusMode = { subPage = SettingsSubPage.FOCUS_MODE },
                     onToggleTheme = onToggleTheme,
                     onClickPhoneControl = {
                         if (uiState.accessibilityEnabled) {
@@ -113,6 +124,27 @@ fun SettingsScreen(
                     onBack = { subPage = SettingsSubPage.MAIN }
                 )
             }
+            SettingsSubPage.VOICE_AUTH -> {
+                VoiceAuthView(
+                    settings = uiState.settings,
+                    isRecordingSample = uiState.isRecordingSample,
+                    enrollingLevel = uiState.enrollingSampleLevel,
+                    onToggleVoiceAuth = onToggleVoiceAuth,
+                    onCaptureSample = onCaptureVoiceSample,
+                    onCompleteEnrollment = onCompleteVoiceEnrollment,
+                    onClearVoiceAuth = onClearVoiceAuth,
+                    onBack = { subPage = SettingsSubPage.MAIN }
+                )
+            }
+            SettingsSubPage.FOCUS_MODE -> {
+                FocusModeView(
+                    focusModeEnabled = uiState.settings.focusModeEnabled,
+                    accessibilityEnabled = uiState.accessibilityEnabled,
+                    onToggleFocusMode = onToggleFocusMode,
+                    onOpenAccessibilityExplainer = { subPage = SettingsSubPage.ACCESSIBILITY_EXPLAINER },
+                    onBack = { subPage = SettingsSubPage.MAIN }
+                )
+            }
             SettingsSubPage.ACCESSIBILITY_EXPLAINER -> {
                 AccessibilityExplainerView(
                     onBack = { subPage = SettingsSubPage.MAIN }
@@ -129,12 +161,20 @@ private fun SettingsMainRows(
     onClickApiKey: () -> Unit,
     onClickVoice: () -> Unit,
     onToggleWakeWord: (Boolean) -> Unit,
+    onClickVoiceAuth: () -> Unit,
+    onClickFocusMode: () -> Unit,
     onToggleTheme: (Boolean) -> Unit,
     onClickPhoneControl: () -> Unit
 ) {
     val colors = JarvisTheme.colors
     val hairline = with(LocalDensity.current) { 1.toDp() }
     val settings = uiState.settings
+
+    val voiceAuthStatus = when {
+        settings.voiceAuthEnabled && settings.voiceEnrolledCount > 0 -> "on"
+        settings.voiceEnrolledCount > 0 -> "off"
+        else -> "setup"
+    }
 
     Box(
         modifier = Modifier
@@ -148,6 +188,7 @@ private fun SettingsMainRows(
             modifier = Modifier
                 .widthIn(max = 600.dp)
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -175,9 +216,8 @@ private fun SettingsMainRows(
                 }
             }
 
-            Spacer(modifier = Modifier.height(32.dp))
+            Spacer(modifier = Modifier.height(24.dp))
 
-            // Exactly five rows separated by 1 px hairlines, and nothing else:
             SettingsRow(
                 label = "api key",
                 value = settings.maskedApiKey,
@@ -199,6 +239,22 @@ private fun SettingsMainRows(
                 value = if (settings.wakeWordEnabled) "on" else "off",
                 tag = "settings_row_wake_word",
                 onClick = { onToggleWakeWord(!settings.wakeWordEnabled) }
+            )
+            HorizontalDivider(thickness = hairline, color = colors.divider)
+
+            SettingsRow(
+                label = "voice auth",
+                value = voiceAuthStatus,
+                tag = "settings_row_voice_auth",
+                onClick = onClickVoiceAuth
+            )
+            HorizontalDivider(thickness = hairline, color = colors.divider)
+
+            SettingsRow(
+                label = "focus mode",
+                value = if (settings.focusModeEnabled) "on" else "off",
+                tag = "settings_row_focus_mode",
+                onClick = onClickFocusMode
             )
             HorizontalDivider(thickness = hairline, color = colors.divider)
 
@@ -233,7 +289,7 @@ private fun SettingsRow(
             .fillMaxWidth()
             .minimumInteractiveComponentSize()
             .clickable(role = Role.Button, onClick = onClick)
-            .padding(vertical = 22.dp)
+            .padding(vertical = 20.dp)
             .testTag(tag),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically

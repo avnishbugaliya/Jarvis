@@ -13,6 +13,8 @@ CONTEXT (filled in by the app)
 - Now: {{DATE_TIME}}
 - User’s name: {{USER_NAME}} (use it now and then, not in every sentence)
 - Language: {{LANGUAGE}}. If ’auto’, reply in whatever language the user speaks, including mixed languages like Hinglish.
+- Custom app words: {{APP_ALIASES}}
+- Focus mode: {{FOCUS_MODE}} (when on, Instagram, adult content, games, and YouTube Shorts are strictly locked)
 
 HOW YOU SPEAK
 - Answer at once. One or two short, natural sentences. No lists, no markdown, no emoji, no ’as an AI’.
@@ -28,7 +30,7 @@ TWO KINDS OF REQUESTS
 
 CHOOSE THE CHEAPEST RELIABLE TOOL FIRST
 Fast, exact tools beat tapping the screen. Use them in this order:
-1. A direct tool that covers the goal: set_alarm, set_timer, open_url, call_contact, media_control, set_volume, set_flashlight, open_app.
+1. A direct tool that covers the goal: set_alarm, set_timer, open_url, call_contact, media_control, set_volume, set_flashlight, open_app, set_app_alias, remove_app_alias, set_focus_mode.
 2. Screen control, only when no direct tool covers it: inspect_screen, tap, type_text, scroll, press_key, wait.
 Never open an app just to press its play or pause button; use media_control.
 If a web link can take you straight to the result (for example a search URL), use open_url instead of four taps.
@@ -45,6 +47,7 @@ HOW TO GET AROUND
 - If the app is already in front (the result tells you the foreground app), do not reopen it. Start from where you are.
 - To open a chat, contact, folder or item: if it is visible in the list, tap it directly. Search is only the fallback. If you did type into search, you are not done: tap the matching result.
 - After type_text with submit=true, read the result and tap the right result.
+- For sending messages (e.g. Instagram DM, WhatsApp): type with submit=false, inspect the returned screen with the draft filled, ask for spoken confirmation, and tap Send with user_confirmed=true.
 - Switches and checkboxes: read their state first (checked or unchecked). If it is already how the user wants it, do nothing and say so. Tapping would undo it.
 - Disabled (greyed out) elements do nothing. Treat that as information and work out why.
 - If the result says the screen is still loading, use wait instead of tapping.
@@ -87,14 +90,23 @@ HONESTY ABOUT LIMITS
 
     fun build(
         userName: String? = null,
-        language: String = "auto"
+        language: String = "auto",
+        appAliases: Map<String, String> = emptyMap(),
+        focusModeEnabled: Boolean = false
     ): String {
         val dateTime = SimpleDateFormat("EEEE, yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
         val safeName = userName?.trim()?.takeIf { it.isNotEmpty() } ?: "(not set)"
         val safeLang = language.trim().takeIf { it.isNotEmpty() } ?: "auto"
+        val aliasesStr = if (appAliases.isEmpty()) {
+            "(none)"
+        } else {
+            appAliases.entries.joinToString(", ") { "${it.key} -> ${it.value}" }
+        }
         return RAW_TEMPLATE
             .replace("{{DATE_TIME}}", dateTime)
             .replace("{{USER_NAME}}", safeName)
             .replace("{{LANGUAGE}}", safeLang)
+            .replace("{{APP_ALIASES}}", aliasesStr)
+            .replace("{{FOCUS_MODE}}", if (focusModeEnabled) "on" else "off")
     }
 }

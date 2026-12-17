@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -19,13 +21,18 @@ data class JarvisSettingsState(
     val voiceName: String = JarvisConstants.DEFAULT_VOICE,
     val wakeWordEnabled: Boolean = true,
     val isDarkTheme: Boolean = true,
-    val batteryPromptShown: Boolean = false
+    val batteryPromptShown: Boolean = false,
+    val voiceAuthEnabled: Boolean = false,
+    val voiceEnrolledCount: Int = 0,
+    val hasFallbackPin: Boolean = false,
+    val focusModeEnabled: Boolean = false
 )
 
 object JarvisConstants {
     const val GEMINI_LIVE_MODEL = "models/gemini-3.1-flash-live-preview"
     const val DEFAULT_VOICE = "Kore"
     val WAKE_PHRASES = listOf("hey jarvis", "ok jarvis", "jarvis")
+    const val REQUIRED_VOICE_SAMPLES = 4
 
     val AVAILABLE_VOICES = listOf(
         VoiceOption("Aoede", isFemale = true),
@@ -107,6 +114,128 @@ class JarvisPreferences(context: Context) {
         refresh()
     }
 
+    fun isVoiceAuthEnabled(): Boolean = uiPrefs.getBoolean(KEY_VOICE_AUTH_ENABLED, false)
+
+    fun setVoiceAuthEnabled(enabled: Boolean) {
+        uiPrefs.edit().putBoolean(KEY_VOICE_AUTH_ENABLED, enabled).apply()
+        refresh()
+    }
+
+    fun saveVoiceprint(centroid: FloatArray, sampleCount: Int) {
+        val encoded = centroid.joinToString(",") { it.toString() }
+        securePrefs.edit()
+            .putString(KEY_VOICEPRINT_VECTOR, encoded)
+            .putInt(KEY_VOICE_SAMPLE_COUNT, sampleCount)
+            .apply()
+        refresh()
+    }
+
+    fun getVoiceprint(): FloatArray? {
+        val raw = securePrefs.getString(KEY_VOICEPRINT_VECTOR, null) ?: return null
+        val parts = raw.split(',').mapNotNull { it.toFloatOrNull() }
+        return if (parts.isNotEmpty()) parts.toFloatArray() else null
+    }
+
+    fun getVoiceSampleCount(): Int = securePrefs.getInt(KEY_VOICE_SAMPLE_COUNT, 0)
+
+    fun clearVoiceprint() {
+        securePrefs.edit()
+            .remove(KEY_VOICEPRINT_VECTOR)
+            .remove(KEY_VOICE_SAMPLE_COUNT)
+            .apply()
+        uiPrefs.edit().putBoolean(KEY_VOICE_AUTH_ENABLED, false).apply()
+        refresh()
+    }
+
+    fun setFallbackPin(pin: String): Boolean {
+        val clean = pin.trim()
+        if (clean.length != 4 || !clean.all { it.isDigit() }) return false
+        val salt = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
+        val hash = hashPin(salt, clean)
+        securePrefs.edit()
+            .putString(KEY_FALLBACK_PIN_SALT, android.util.Base64.encodeToString(salt, android.util.Base64.NO_WRAP))
+            .putString(KEY_FALLBACK_PIN_HASH, android.util.Base64.encodeToString(hash, android.util.Base64.NO_WRAP))
+            .apply()
+        refresh()
+        return true
+    }
+
+    fun hasFallbackPin(): Boolean =
+        !securePrefs.getString(KEY_FALLBACK_PIN_HASH, null).isNullOrBlank()
+
+    fun verifyFallbackPin(pin: String): Boolean {
+        val clean = pin.trim()
+        if (clean.length != 4 || !clean.all { it.isDigit() }) return false
+        val saltB64 = securePrefs.getString(KEY_FALLBACK_PIN_SALT, null) ?: return false
+        val hashB64 = securePrefs.getString(KEY_FALLBACK_PIN_HASH, null) ?: return false
+        val salt = runCatching { android.util.Base64.decode(saltB64, android.util.Base64.NO_WRAP) }.getOrNull() ?: return false
+        val expected = runCatching { android.util.Base64.decode(hashB64, android.util.Base64.NO_WRAP) }.getOrNull() ?: return false
+        val candidate = hashPin(salt, clean)
+        return java.security.MessageDigest.isEqual(expected, candidate)
+    }
+
+    fun isFocusModeEnabled(): Boolean = uiPrefs.getBoolean(KEY_FOCUS_MODE_ENABLED, false)
+
+    fun setFocusModeEnabled(enabled: Boolean) {
+        uiPrefs.edit().putBoolean(KEY_FOCUS_MODE_ENABLED, enabled).apply()
+        refresh()
+    }
+
+    private fun hashPin(salt: ByteArray, pin: String): ByteArray {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        digest.update(salt)
+        digest.update(pin.toByteArray(Charsets.UTF_8))
+        return digest.digest()
+    }
+
+    fun getAppAliases(): Map<String, String> {
+        val raw = uiPrefs.getString(KEY_APP_ALIASES, null) ?: return emptyMap()
+        val obj = runCatching { JsonParser.parseString(raw).asJsonObject }.getOrNull() ?: return emptyMap()
+        val result = LinkedHashMap<String, String>()
+        for (entry in obj.entrySet()) {
+            val k = entry.key.trim().lowercase()
+            val v = runCatching { entry.value.asString.trim() }.getOrNull().orEmpty()
+            if (k.isNotEmpty() && v.isNotEmpty()) {
+                result[k] = v
+            }
+        }
+        return result
+    }
+
+    fun setAppAlias(alias: String, targetApp: String) {
+        val cleanAlias = alias.trim().lowercase()
+        val cleanTarget = targetApp.trim()
+        if (cleanAlias.isEmpty() || cleanTarget.isEmpty()) return
+        val updated = LinkedHashMap(getAppAliases())
+        updated[cleanAlias] = cleanTarget
+        saveAliases(updated)
+    }
+
+    fun removeAppAlias(alias: String): Boolean {
+        val cleanAlias = alias.trim().lowercase()
+        if (cleanAlias.isEmpty()) return false
+        val updated = LinkedHashMap(getAppAliases())
+        val removed = updated.remove(cleanAlias) != null
+        if (removed) {
+            saveAliases(updated)
+        }
+        return removed
+    }
+
+    fun resolveAppAlias(query: String): String? {
+        val norm = query.trim().lowercase()
+        if (norm.isEmpty()) return null
+        return getAppAliases()[norm]
+    }
+
+    private fun saveAliases(aliases: Map<String, String>) {
+        val obj = JsonObject()
+        for ((k, v) in aliases) {
+            obj.addProperty(k, v)
+        }
+        uiPrefs.edit().putString(KEY_APP_ALIASES, obj.toString()).apply()
+    }
+
     fun refresh() {
         _state.value = readState()
     }
@@ -124,7 +253,11 @@ class JarvisPreferences(context: Context) {
             voiceName = getVoiceName(),
             wakeWordEnabled = isWakeWordEnabled(),
             isDarkTheme = isDarkTheme(),
-            batteryPromptShown = hasShownBatteryPrompt()
+            batteryPromptShown = hasShownBatteryPrompt(),
+            voiceAuthEnabled = isVoiceAuthEnabled(),
+            voiceEnrolledCount = getVoiceSampleCount(),
+            hasFallbackPin = hasFallbackPin(),
+            focusModeEnabled = isFocusModeEnabled()
         )
     }
 
@@ -136,5 +269,12 @@ class JarvisPreferences(context: Context) {
         private const val KEY_WAKE_WORD = "wake_word_enabled"
         private const val KEY_DARK_THEME = "dark_theme_enabled"
         private const val KEY_BATTERY_PROMPT_SHOWN = "battery_prompt_shown"
+        private const val KEY_APP_ALIASES = "custom_app_aliases"
+        private const val KEY_VOICE_AUTH_ENABLED = "voice_auth_enabled"
+        private const val KEY_VOICEPRINT_VECTOR = "voiceprint_vector"
+        private const val KEY_VOICE_SAMPLE_COUNT = "voice_sample_count"
+        private const val KEY_FALLBACK_PIN_SALT = "fallback_pin_salt"
+        private const val KEY_FALLBACK_PIN_HASH = "fallback_pin_hash"
+        private const val KEY_FOCUS_MODE_ENABLED = "focus_mode_enabled"
     }
 }

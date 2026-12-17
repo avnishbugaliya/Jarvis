@@ -176,6 +176,13 @@ class GeminiLiveClient(
     private fun handleJsonMessage(raw: String, listener: GeminiLiveListener) {
         val root = runCatching { JsonParser.parseString(raw).asJsonObject }.getOrNull() ?: return
 
+        root.getAsJsonObject("error")?.let { errObj ->
+            val code = errObj.get("code")?.asInt
+            val msg = errObj.get("message")?.asString?.take(48) ?: "server error"
+            listener.onClosedOrFailed(code, msg, isFailure = true)
+            return
+        }
+
         if (root.has("setupComplete")) {
             listener.onSetupComplete()
         }

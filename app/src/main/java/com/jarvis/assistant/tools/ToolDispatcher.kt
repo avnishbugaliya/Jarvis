@@ -20,9 +20,10 @@ data class ToolLogEntry(
 class ToolDispatcher(
     context: Context,
     private val prefs: JarvisPreferences,
-    private val onVoiceUpdated: (String) -> Unit
+    private val onVoiceUpdated: (String) -> Unit,
+    onFocusBlocked: (FocusBlockCategory) -> Unit = {}
 ) {
-    private val directTools = DirectTools(context.applicationContext)
+    private val directTools = DirectTools(context.applicationContext, prefs, onFocusBlocked)
     private val cancelled = AtomicBoolean(false)
     private val actionLog = ArrayDeque<ToolLogEntry>(MAX_LOG_ENTRIES)
 
@@ -104,6 +105,9 @@ class ToolDispatcher(
             "set_alarm" -> directTools.setAlarm(args.int("hour", 7), args.int("minute", 0), args.strOrNull("label"))
             "set_timer" -> directTools.setTimer(args.int("seconds", 60), args.strOrNull("label"))
             "call_contact" -> directTools.callContact(args.str("name"), args.bool("user_confirmed", false))
+            "set_app_alias" -> directTools.setAppAlias(args.str("alias"), args.str("target_app"))
+            "remove_app_alias" -> directTools.removeAppAlias(args.str("alias"))
+            "set_focus_mode" -> directTools.setFocusMode(args.bool("enabled", true))
             "set_voice" -> handleSetVoice(args.str("name"))
             "task_done" -> {
                 taskStepCount = 0

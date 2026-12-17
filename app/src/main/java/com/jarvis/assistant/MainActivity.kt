@@ -102,7 +102,9 @@ class MainActivity : ComponentActivity() {
                                     onLongPressStatus = { controller.toggleDebugRow() },
                                     onSelectDebugState = { controller.setDebugStateOverride(it) },
                                     onDebugAudioChange = { controller.setDebugAudioLevel(it) },
-                                    onToggleDebugPulse = { controller.toggleDebugPulse() }
+                                    onToggleDebugPulse = { controller.toggleDebugPulse() },
+                                    onSubmitPin = { pin -> controller.submitPinChallenge(pin) },
+                                    onCancelPin = { controller.cancelPinChallenge() }
                                 )
                             }
                             AppPage.SETTINGS -> {
@@ -117,6 +119,13 @@ class MainActivity : ComponentActivity() {
                                         syncForegroundService()
                                     },
                                     onToggleTheme = { isDark -> controller.setDarkTheme(isDark) },
+                                    onToggleVoiceAuth = { enabled -> controller.setVoiceAuthEnabled(enabled) },
+                                    onCaptureVoiceSample = { callback -> controller.startVoiceSampleCapture(callback) },
+                                    onCompleteVoiceEnrollment = { samples, pin ->
+                                        controller.completeVoiceEnrollment(samples, pin)
+                                    },
+                                    onClearVoiceAuth = { controller.clearVoiceAuth() },
+                                    onToggleFocusMode = { enabled -> controller.setFocusModeEnabled(enabled) },
                                     onBack = { currentPage = AppPage.HOME }
                                 )
                             }

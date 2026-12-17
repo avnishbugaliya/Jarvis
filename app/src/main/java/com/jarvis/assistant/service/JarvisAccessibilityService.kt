@@ -10,7 +10,12 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.jarvis.assistant.audio.FocusAudioPlayer
+import com.jarvis.assistant.data.JarvisPreferences
 import com.jarvis.assistant.tools.BlockedApps
+import com.jarvis.assistant.tools.FocusBlockCategory
+import com.jarvis.assistant.tools.FocusGuard
+import com.jarvis.assistant.tools.InspectedElement
 import com.jarvis.assistant.tools.ScreenInspector
 import com.jarvis.assistant.tools.ScreenSnapshot
 import java.util.concurrent.CompletableFuture
@@ -20,19 +25,37 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     private var handlerThread: HandlerThread? = null
     private var workerHandler: Handler? = null
+    private lateinit var prefs: JarvisPreferences
 
     @Volatile
     private var lastSnapshot: ScreenSnapshot? = null
+    @Volatile
+    private var lastFocusScanMs: Long = 0L
+    @Volatile
+    private var lastFocusKickMs: Long = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        prefs = JarvisPreferences(applicationContext)
         handlerThread = HandlerThread("JarvisAccessibilityThread").apply { start() }
         workerHandler = Handler(handlerThread!!.looper)
         instance = this
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Screen snapshots are pulled on demand via ScreenInspector on workerHandler.
+        if (event == null || !::prefs.isInitialized || !prefs.isFocusModeEnabled()) return
+        val handler = workerHandler ?: return
+
+        val now = System.currentTimeMillis()
+        val isWindowChange = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        if (!isWindowChange && (now - lastFocusScanMs) < FOCUS_SCAN_THROTTLE_MS) {
+            return
+        }
+        lastFocusScanMs = now
+
+        handler.post {
+            checkAndEnforceFocusMode()
+        }
     }
 
     override fun onInterrupt() {}
@@ -48,10 +71,19 @@ class JarvisAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    fun currentForegroundPackage(): String =
+        runCatching { rootInActiveWindow?.packageName?.toString().orEmpty() }.getOrDefault("")
+
     fun inspectScreen(): ScreenSnapshot = runOnWorker {
         val snap = captureCurrent(previousSignature = null)
         if (snap.ok && BlockedApps.isBlockedPackageOrName(snap.packageName)) {
             return@runOnWorker blockedSnapshot(snap)
+        }
+        if (snap.ok && ::prefs.isInitialized && prefs.isFocusModeEnabled()) {
+            FocusGuard.checkActiveScreen(this, rootInActiveWindow)?.let { cat ->
+                enforceFocusKick(cat)
+                return@runOnWorker focusBlockedSnapshot(snap, cat)
+            }
         }
         lastSnapshot = snap
         snap
@@ -70,31 +102,36 @@ class JarvisAccessibilityService : AccessibilityService() {
         if (currentCheck.ok && BlockedApps.isBlockedPackageOrName(currentCheck.packageName)) {
             return@runOnWorker blockedSnapshot(currentCheck)
         }
-        if (!currentCheck.ok) return@runOnWorker currentCheck
-        if (currentCheck.signature != prev.signature) {
-            lastSnapshot = currentCheck
-            return@runOnWorker currentCheck.copy(
-                ok = false,
-                error = "stale_screen",
-                hint = "Screen changed before tap; inspect the updated elements."
-            )
+        if (currentCheck.ok && ::prefs.isInitialized && prefs.isFocusModeEnabled()) {
+            FocusGuard.checkActiveScreen(this, rootInActiveWindow)?.let { cat ->
+                enforceFocusKick(cat)
+                return@runOnWorker focusBlockedSnapshot(currentCheck, cat)
+            }
         }
+        if (!currentCheck.ok) return@runOnWorker currentCheck
 
-        val target = currentCheck.elements.firstOrNull { it.number == number }
-            ?: return@runOnWorker currentCheck.copy(
-                ok = false,
-                error = "stale_screen",
-                hint = "Element [$number] not found on screen."
-            )
-
-        if (!target.label.equals(label.trim(), ignoreCase = true) &&
-            !target.label.contains(label.trim(), ignoreCase = true)
-        ) {
-            return@runOnWorker currentCheck.copy(
-                ok = false,
-                error = "label_mismatch",
-                hint = "Element [$number] is \"${target.label}\", not \"$label\"."
-            )
+        val target = resolveTargetElement(
+            prev = prev,
+            current = currentCheck,
+            number = number,
+            requestedLabel = label,
+            preferEditable = false
+        ) ?: run {
+            lastSnapshot = currentCheck
+            val exactAtNumber = currentCheck.elements.firstOrNull { it.number == number }
+            return@runOnWorker if (currentCheck.packageName != prev.packageName || exactAtNumber == null) {
+                currentCheck.copy(
+                    ok = false,
+                    error = "stale_screen",
+                    hint = "Screen changed before tap; inspect the updated elements."
+                )
+            } else {
+                currentCheck.copy(
+                    ok = false,
+                    error = "label_mismatch",
+                    hint = "Element [$number] is \"${exactAtNumber.label}\", not \"$label\"."
+                )
+            }
         }
 
         if (BlockedApps.isRiskyTapLabel(target.label) && !userConfirmed) {
@@ -115,7 +152,7 @@ class JarvisAccessibilityService : AccessibilityService() {
             )
         }
 
-        val settled = waitAndSettle(prev.signature)
+        val settled = waitAndSettle(prev.signature, prev.stableStructureKey)
         lastSnapshot = settled
         settled
     }
@@ -134,31 +171,40 @@ class JarvisAccessibilityService : AccessibilityService() {
         if (currentCheck.ok && BlockedApps.isBlockedPackageOrName(currentCheck.packageName)) {
             return@runOnWorker blockedSnapshot(currentCheck)
         }
-        if (!currentCheck.ok) return@runOnWorker currentCheck
-        if (currentCheck.signature != prev.signature) {
-            lastSnapshot = currentCheck
-            return@runOnWorker currentCheck.copy(
-                ok = false,
-                error = "stale_screen",
-                hint = "Screen changed before typing; use the updated elements."
-            )
+        if (currentCheck.ok && ::prefs.isInitialized && prefs.isFocusModeEnabled()) {
+            FocusGuard.checkTextInput(text)?.let { cat ->
+                enforceFocusKick(cat)
+                return@runOnWorker focusBlockedSnapshot(currentCheck, cat)
+            }
+            FocusGuard.checkActiveScreen(this, rootInActiveWindow)?.let { cat ->
+                enforceFocusKick(cat)
+                return@runOnWorker focusBlockedSnapshot(currentCheck, cat)
+            }
         }
+        if (!currentCheck.ok) return@runOnWorker currentCheck
 
-        val target = currentCheck.elements.firstOrNull { it.number == number }
-            ?: return@runOnWorker currentCheck.copy(
-                ok = false,
-                error = "stale_screen",
-                hint = "Element [$number] not found."
-            )
-
-        if (!target.label.equals(label.trim(), ignoreCase = true) &&
-            !target.label.contains(label.trim(), ignoreCase = true)
-        ) {
-            return@runOnWorker currentCheck.copy(
-                ok = false,
-                error = "label_mismatch",
-                hint = "Element [$number] is \"${target.label}\", not \"$label\"."
-            )
+        val target = resolveTargetElement(
+            prev = prev,
+            current = currentCheck,
+            number = number,
+            requestedLabel = label,
+            preferEditable = true
+        ) ?: run {
+            lastSnapshot = currentCheck
+            val exactAtNumber = currentCheck.elements.firstOrNull { it.number == number }
+            return@runOnWorker if (currentCheck.packageName != prev.packageName || exactAtNumber == null) {
+                currentCheck.copy(
+                    ok = false,
+                    error = "stale_screen",
+                    hint = "Screen changed before typing; use the updated elements."
+                )
+            } else {
+                currentCheck.copy(
+                    ok = false,
+                    error = "label_mismatch",
+                    hint = "Element [$number] is \"${exactAtNumber.label}\", not \"$label\"."
+                )
+            }
         }
 
         if (BlockedApps.isBlockedTextInput(target.label, target.isPassword, text)) {
@@ -169,9 +215,10 @@ class JarvisAccessibilityService : AccessibilityService() {
             )
         }
 
-        val editableNode = findEditableNode(target.node) ?: target.node
-        editableNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-        editableNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        var editableNode = findEditableNode(target.node) ?: target.node
+        if (!editableNode.isFocused) {
+            editableNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        }
 
         if (clearFirst) {
             val clearArgs = Bundle().apply {
@@ -183,7 +230,27 @@ class JarvisAccessibilityService : AccessibilityService() {
         val setArgs = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
-        val typed = editableNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)
+        var typed = editableNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)
+
+        if (!typed) {
+            // Focus/click first and re-resolve live focused EditText (fixes Instagram/Compose wrappers).
+            performNodeClick(editableNode, target.bounds, longClick = false)
+            Thread.sleep(180L)
+            val focusedInput = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                ?.takeIf { it.isEditable }
+            if (focusedInput != null) {
+                editableNode = focusedInput
+            }
+            editableNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            if (clearFirst) {
+                val clearArgs = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+                }
+                editableNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, clearArgs)
+            }
+            typed = editableNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)
+        }
+
         if (!typed) {
             return@runOnWorker currentCheck.copy(
                 ok = false,
@@ -193,11 +260,11 @@ class JarvisAccessibilityService : AccessibilityService() {
         }
 
         if (submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Thread.sleep(120)
+            Thread.sleep(120L)
             editableNode.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
         }
 
-        val settled = waitAndSettle(prev.signature)
+        val settled = waitAndSettle(prev.signature, prev.stableStructureKey)
         lastSnapshot = settled
         settled
     }
@@ -227,7 +294,7 @@ class JarvisAccessibilityService : AccessibilityService() {
             }
         }
 
-        val settled = waitAndSettle(prev.signature)
+        val settled = waitAndSettle(prev.signature, prev.stableStructureKey)
         lastSnapshot = settled
         settled
     }
@@ -241,7 +308,7 @@ class JarvisAccessibilityService : AccessibilityService() {
             else -> return@runOnWorker errorSnapshot("invalid_key", "Use back, home, or recents.")
         }
         performGlobalAction(action)
-        val settled = waitAndSettle(prev.signature)
+        val settled = waitAndSettle(prev.signature, prev.stableStructureKey)
         lastSnapshot = settled
         settled
     }
@@ -253,37 +320,125 @@ class JarvisAccessibilityService : AccessibilityService() {
         if (snap.ok && BlockedApps.isBlockedPackageOrName(snap.packageName)) {
             return@runOnWorker blockedSnapshot(snap)
         }
+        if (snap.ok && ::prefs.isInitialized && prefs.isFocusModeEnabled()) {
+            FocusGuard.checkActiveScreen(this, rootInActiveWindow)?.let { cat ->
+                enforceFocusKick(cat)
+                return@runOnWorker focusBlockedSnapshot(snap, cat)
+            }
+        }
         lastSnapshot = snap
         snap
+    }
+
+    private fun checkAndEnforceFocusMode() {
+        if (!::prefs.isInitialized || !prefs.isFocusModeEnabled()) return
+        val cat = FocusGuard.checkActiveScreen(this, rootInActiveWindow) ?: return
+        enforceFocusKick(cat)
+    }
+
+    private fun enforceFocusKick(category: FocusBlockCategory) {
+        val now = System.currentTimeMillis()
+        if ((now - lastFocusKickMs) < FOCUS_KICK_DEBOUNCE_MS) return
+        lastFocusKickMs = now
+
+        if (category == FocusBlockCategory.YOUTUBE_SHORTS) {
+            performGlobalAction(GLOBAL_ACTION_BACK)
+            workerHandler?.postDelayed({
+                performGlobalAction(GLOBAL_ACTION_HOME)
+            }, 130L) ?: performGlobalAction(GLOBAL_ACTION_HOME)
+        } else {
+            performGlobalAction(GLOBAL_ACTION_HOME)
+        }
+
+        FocusAudioPlayer.playIntervention(applicationContext)
+        onFocusBlockedEvent?.invoke(category)
+    }
+
+    /**
+     * Resolves an element even if dynamic UI ticks (blinking cursors, animated feeds, keyboard
+     * open/close shifting element bounds/indices) changed the raw pixel signature in the same app.
+     */
+    private fun resolveTargetElement(
+        prev: ScreenSnapshot,
+        current: ScreenSnapshot,
+        number: Int,
+        requestedLabel: String,
+        preferEditable: Boolean
+    ): InspectedElement? {
+        val cleanReq = requestedLabel.trim()
+        if (cleanReq.isEmpty()) return null
+
+        val samePackage = current.packageName == prev.packageName
+
+        // 1. Exact index + label match
+        val atNum = current.elements.firstOrNull { it.number == number }
+        if (atNum != null && labelsMatch(atNum.label, cleanReq)) {
+            return atNum
+        }
+
+        // 2. If screen signature didn't change, don't remap across indices so label_mismatch triggers accurately.
+        if (!samePackage || current.signature == prev.signature) {
+            return null
+        }
+
+        // 3. Semantic rebind within the same package (e.g., keyboard opened & shifted element numbers)
+        val prevElem = prev.elements.firstOrNull { it.number == number }
+        val candidates = current.elements.filter { el ->
+            labelsMatch(el.label, cleanReq) &&
+                (!preferEditable || el.isEditable || findEditableNode(el.node) != null)
+        }
+        if (candidates.isEmpty()) return null
+        if (candidates.size == 1) return candidates.first()
+
+        return if (prevElem != null) {
+            candidates.minByOrNull {
+                val dx = it.bounds.centerX() - prevElem.bounds.centerX()
+                val dy = it.bounds.centerY() - prevElem.bounds.centerY()
+                dx * dx + dy * dy
+            }
+        } else {
+            candidates.first()
+        }
+    }
+
+    private fun labelsMatch(actual: String, requested: String): Boolean {
+        if (actual.equals(requested, ignoreCase = true)) return true
+        if (requested.length >= 2 && actual.contains(requested, ignoreCase = true)) return true
+        return false
     }
 
     private fun captureCurrent(previousSignature: String?): ScreenSnapshot =
         ScreenInspector.capture(this, rootInActiveWindow, windows, previousSignature)
 
-    private fun waitAndSettle(previousSignature: String?): ScreenSnapshot {
-        Thread.sleep(300L)
-        val deadline = System.currentTimeMillis() + 1500L
+    private fun waitAndSettle(
+        previousSignature: String?,
+        previousStructKey: String? = null
+    ): ScreenSnapshot {
+        Thread.sleep(260L)
+        val deadline = System.currentTimeMillis() + 1200L
         var stableSince = System.currentTimeMillis()
         var latest = captureCurrent(previousSignature)
-        var lastSig = latest.signature
+        var lastStruct = latest.stableStructureKey
 
         while (System.currentTimeMillis() < deadline) {
             Thread.sleep(100L)
             val next = captureCurrent(previousSignature)
-            if (next.signature != lastSig) {
-                lastSig = next.signature
+            if (next.stableStructureKey != lastStruct || next.packageName != latest.packageName) {
+                lastStruct = next.stableStructureKey
                 stableSince = System.currentTimeMillis()
             }
             latest = next
-            if (!next.loading && System.currentTimeMillis() - stableSince >= 250L) {
+            if (!next.loading && System.currentTimeMillis() - stableSince >= 200L) {
                 break
             }
         }
 
-        val finalLoading = latest.loading || (System.currentTimeMillis() - stableSince < 250L)
+        val structureStillMoving = System.currentTimeMillis() - stableSince < 200L
+        val changed = (previousSignature != null && latest.signature != previousSignature) ||
+            (previousStructKey != null && latest.stableStructureKey != previousStructKey)
         return latest.copy(
-            screenChanged = previousSignature != null && latest.signature != previousSignature,
-            loading = finalLoading
+            screenChanged = changed,
+            loading = latest.loading || structureStillMoving
         )
     }
 
@@ -394,6 +549,14 @@ class JarvisAccessibilityService : AccessibilityService() {
         hint = "Sensitive financial, wallet, authenticator, or password app is blocked for safety."
     )
 
+    private fun focusBlockedSnapshot(snap: ScreenSnapshot, category: FocusBlockCategory) = snap.copy(
+        ok = false,
+        elementsText = "",
+        elements = emptyList(),
+        error = "focus_blocked",
+        hint = category.hintMessage
+    )
+
     private fun errorSnapshot(error: String, hint: String) = ScreenSnapshot(
         ok = false,
         screenChanged = false,
@@ -410,9 +573,15 @@ class JarvisAccessibilityService : AccessibilityService() {
     )
 
     companion object {
+        private const val FOCUS_SCAN_THROTTLE_MS = 450L
+        private const val FOCUS_KICK_DEBOUNCE_MS = 1100L
+
         @Volatile
         var instance: JarvisAccessibilityService? = null
             private set
+
+        @Volatile
+        var onFocusBlockedEvent: ((FocusBlockCategory) -> Unit)? = null
 
         fun isConnected(): Boolean = instance != null
     }

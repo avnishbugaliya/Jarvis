@@ -10,6 +10,7 @@ import com.google.gson.JsonParser
 import com.jarvis.assistant.data.JarvisConstants
 import org.vosk.Model
 import org.vosk.Recognizer
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
 class WakeWordEngine(private val context: Context) {
@@ -22,7 +23,7 @@ class WakeWordEngine(private val context: Context) {
     private var workerThread: Thread? = null
 
     fun start(
-        onWakeDetected: (String) -> Unit,
+        onWakeDetected: (phrase: String, recentPcm16k: ByteArray) -> Unit,
         onError: (String) -> Unit
     ): Boolean {
         synchronized(lock) {
@@ -67,6 +68,8 @@ class WakeWordEngine(private val context: Context) {
             recognizer = rec
             audioRecord = record
 
+            val ring = PcmRingBuffer(RING_BUFFER_BYTES)
+
             val thread = Thread({
                 Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
                 val buffer = ByteArray(READ_BYTES)
@@ -80,12 +83,14 @@ class WakeWordEngine(private val context: Context) {
                         continue
                     }
 
+                    ring.write(buffer, bytesRead)
+
                     // Ignore partialResult completely; only evaluate finalized recognizer output.
                     val isFinal = rec.acceptWaveForm(buffer, bytesRead)
                     if (isFinal) {
                         val phrase = extractMatchedPhrase(rec.result)
                         if (phrase != null && running.get()) {
-                            onWakeDetected(phrase)
+                            onWakeDetected(phrase, ring.snapshot())
                             break
                         }
                     }
@@ -99,8 +104,43 @@ class WakeWordEngine(private val context: Context) {
     }
 
     /**
+     * Captures a ~2.2s enrollment sample synchronously while exclusive mic ownership is held.
+     */
+    @SuppressLint("MissingPermission")
+    fun captureEnrollmentSample(
+        durationMs: Long = 2200L,
+        onLevel: (Float) -> Unit
+    ): ByteArray? {
+        val minBuf = AudioRecord.getMinBufferSize(
+            SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        if (minBuf <= 0) return null
+
+        val record = openAndStartRecord(maxOf(minBuf, READ_BYTES * 4)) ?: return null
+        val out = ByteArrayOutputStream(SAMPLE_RATE * 2 * 3)
+        val buffer = ByteArray(READ_BYTES)
+        val targetBytes = ((SAMPLE_RATE * 2 * durationMs) / 1000L).toInt()
+
+        return try {
+            while (out.size() < targetBytes) {
+                val read = record.read(buffer, 0, buffer.size)
+                if (read <= 0) break
+                out.write(buffer, 0, read)
+                onLevel(computeRms(buffer, read))
+            }
+            onLevel(0f)
+            out.toByteArray()
+        } finally {
+            runCatching { record.stop() }
+            runCatching { record.release() }
+        }
+    }
+
+    /**
      * Synchronously stops and releases AudioRecord and closes Recognizer
-     * so LiveVoiceSession never contends for microphone ownership.
+     * so LiveVoiceSession or enrollment never contends for microphone ownership.
      */
     fun stopSync() {
         synchronized(lock) {
@@ -145,17 +185,71 @@ class WakeWordEngine(private val context: Context) {
         return null
     }
 
+    private fun computeRms(buf: ByteArray, len: Int): Float {
+        var sum = 0.0
+        var count = 0
+        var i = 0
+        while (i + 1 < len) {
+            val sample = ((buf[i + 1].toInt() shl 8) or (buf[i].toInt() and 0xFF)).toShort().toFloat() / 32768f
+            sum += sample * sample
+            count++
+            i += 2
+        }
+        val rms = if (count > 0) kotlin.math.sqrt(sum / count).toFloat() else 0f
+        return (rms * 4.5f).coerceIn(0f, 1f)
+    }
+
     private fun extractMatchedPhrase(jsonStr: String): String? {
-        val text = runCatching {
+        val raw = runCatching {
             JsonParser.parseString(jsonStr).asJsonObject.get("text")?.asString
         }.getOrNull()?.trim()?.lowercase().orEmpty()
-        return JarvisConstants.WAKE_PHRASES.firstOrNull { it == text }
+        if (raw.isEmpty()) return null
+        val cleaned = raw.split(Regex("\\s+"))
+            .filter { it.isNotBlank() && it != "[unk]" }
+            .joinToString(" ")
+        if (cleaned.isEmpty()) return null
+        return JarvisConstants.WAKE_PHRASES.firstOrNull { phrase ->
+            cleaned == phrase || cleaned.startsWith("$phrase ") || cleaned.endsWith(" $phrase")
+        }
+    }
+
+    private class PcmRingBuffer(private val capacity: Int) {
+        private val data = ByteArray(capacity)
+        private var writePos = 0
+        private var filled = 0
+
+        fun write(src: ByteArray, len: Int) {
+            var offset = 0
+            var remaining = len
+            while (remaining > 0) {
+                val space = capacity - writePos
+                val chunk = minOf(remaining, space)
+                System.arraycopy(src, offset, data, writePos, chunk)
+                writePos = (writePos + chunk) % capacity
+                filled = minOf(capacity, filled + chunk)
+                offset += chunk
+                remaining -= chunk
+            }
+        }
+
+        fun snapshot(): ByteArray {
+            val out = ByteArray(filled)
+            if (filled < capacity) {
+                System.arraycopy(data, 0, out, 0, filled)
+            } else {
+                val tail = capacity - writePos
+                System.arraycopy(data, writePos, out, 0, tail)
+                System.arraycopy(data, 0, out, tail, writePos)
+            }
+            return out
+        }
     }
 
     companion object {
         private const val SAMPLE_RATE = 16000
         private const val SAMPLE_RATE_F = 16000f
-        private const val READ_BYTES = 3200 // 100 ms chunks at 16 kHz mono 16-bit PCM
+        private const val READ_BYTES = 1600 // 50 ms chunks at 16 kHz mono 16-bit PCM
+        private const val RING_BUFFER_BYTES = SAMPLE_RATE * 2 * 22 / 10 // 2.2 seconds PCM
         private const val GRAMMAR_JSON = """["hey jarvis","ok jarvis","jarvis","[unk]"]"""
     }
 }
