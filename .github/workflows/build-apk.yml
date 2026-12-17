@@ -4,6 +4,8 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
 
 permissions:
   contents: read
@@ -26,8 +28,12 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Set up Android SDK command-line tools
+        uses: android-actions/setup-android@v4
+
       - name: Install Android SDK
         run: |
+          sdkmanager --version
           sdkmanager --install "platforms;android-36.1" "build-tools;36.0.0"
 
       - name: Create temporary debug signing key
@@ -59,4 +65,3 @@ jobs:
           archive: false
           retention-days: 14
           if-no-files-found: error
-          
