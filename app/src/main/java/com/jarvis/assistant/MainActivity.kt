@@ -120,6 +120,7 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onToggleTheme = { isDark -> controller.setDarkTheme(isDark) },
                                     onToggleVoiceAuth = { enabled -> controller.setVoiceAuthEnabled(enabled) },
+                                    onVoiceSensitivityChange = { value -> controller.setVoiceAuthSensitivity(value) },
                                     onCaptureVoiceSample = { callback -> controller.startVoiceSampleCapture(callback) },
                                     onCompleteVoiceEnrollment = { samples, pin ->
                                         controller.completeVoiceEnrollment(samples, pin)

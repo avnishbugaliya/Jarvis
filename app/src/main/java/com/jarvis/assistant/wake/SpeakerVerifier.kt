@@ -19,7 +19,8 @@ data class EnrolledVoiceProfile(
     val stdVec: FloatArray,
     val samples: List<FloatArray>,
     val medianPitchHz: Float,
-    val pitchStdHz: Float
+    val pitchStdHz: Float,
+    val anchorCount: Int = samples.size
 )
 
 data class ExtractedUtterance(
@@ -30,8 +31,8 @@ data class ExtractedUtterance(
 )
 
 sealed class VoiceMatchResult {
-    data class Verified(val confidence: Float) : VoiceMatchResult()
-    data class BorderlineNoisy(val confidence: Float) : VoiceMatchResult()
+    data class Verified(val confidence: Float, val utterance: ExtractedUtterance? = null) : VoiceMatchResult()
+    data class BorderlineNoisy(val confidence: Float, val utterance: ExtractedUtterance? = null) : VoiceMatchResult()
     data class StrangerRejected(val confidence: Float, val reason: String) : VoiceMatchResult()
 }
 
@@ -40,8 +41,8 @@ sealed class VoiceMatchResult {
  *
  * Uses DC-filtered speech burst isolation + 16 liftered MFCCs + 12 MFCC stddevs +
  * 4 delta-MFCCs + fundamental pitch (F0) & spectral features, evaluated via
- * nearest-neighbor + centroid cosine similarity, intra-speaker variance Z-distance,
- * and musical semitone pitch consistency.
+ * nearest-neighbor + centroid cosine similarity, regularized variance Z-distance,
+ * and musical semitone pitch consistency, with sensitivity tuning and adaptive updates.
  */
 object SpeakerVerifier {
 
@@ -54,10 +55,16 @@ object SpeakerVerifier {
     private const val NUM_DELTA = 4
     const val EMBEDDING_SIZE = 36 // 16 MFCC mean + 12 MFCC std + 4 delta mean + 4 pitch/spectral
 
-    private const val VERIFY_CONFIDENCE_THRESHOLD = 0.66f
-    private const val NOISY_BORDERLINE_THRESHOLD = 0.44f
-    private const val STRONG_DEVICE_MEDIA_CONFIDENCE = 0.80f
+    const val DEFAULT_SENSITIVITY = 0.60f
+    private const val STD_FLOOR = 0.068f
+    private const val MAX_ADAPTIVE_SAMPLES = 8
     private const val MIN_ACTIVE_FRAMES = 14
+
+    fun verifyThreshold(sensitivity: Float = DEFAULT_SENSITIVITY): Float =
+        (0.70f - sensitivity.coerceIn(0f, 1f) * 0.24f).coerceIn(0.45f, 0.72f)
+
+    fun borderlineThreshold(sensitivity: Float = DEFAULT_SENSITIVITY): Float =
+        (verifyThreshold(sensitivity) - 0.16f).coerceAtLeast(0.30f)
 
     private val hammingWindow = FloatArray(FRAME_LEN) { n ->
         (0.54 - 0.46 * cos(2.0 * PI * n / (FRAME_LEN - 1))).toFloat()
@@ -260,44 +267,89 @@ object SpeakerVerifier {
 
     fun buildProfile(utterances: List<ExtractedUtterance>): EnrolledVoiceProfile? {
         if (utterances.isEmpty()) return null
-        val dim = utterances.first().embedding.size
-        val mean = FloatArray(dim)
-        val std = FloatArray(dim)
-
-        for (u in utterances) {
-            for (i in 0 until dim) {
-                mean[i] += u.embedding[i]
-            }
-        }
-        val n = utterances.size.toFloat()
-        for (i in 0 until dim) mean[i] /= n
-
-        for (u in utterances) {
-            for (i in 0 until dim) {
-                val d = u.embedding[i] - mean[i]
-                std[i] += d * d
-            }
-        }
-        for (i in 0 until dim) {
-            std[i] = sqrt(std[i] / max(1f, n)).coerceAtLeast(0.032f)
-        }
-        normalizeL2(mean)
-
+        val embeddings = utterances.map { it.embedding }
         val pitches = utterances.map { it.medianPitchHz }.filter { it > 0f }.sorted()
         val medPitch = if (pitches.isNotEmpty()) pitches[pitches.size / 2] else 0f
         val pitchMean = if (pitches.isNotEmpty()) pitches.average().toFloat() else 0f
         val pitchStd = if (pitches.size > 1) {
             sqrt(pitches.sumOf { ((it - pitchMean) * (it - pitchMean)).toDouble() } / pitches.size).toFloat()
         } else {
-            18f
+            22f
         }
+        return recomputeProfileStats(
+            samples = embeddings,
+            medianPitchHz = medPitch,
+            pitchStdHz = pitchStd.coerceIn(12f, 40f),
+            anchorCount = embeddings.size
+        )
+    }
+
+    /**
+     * Blends a newly verified (or PIN-confirmed) owner sample into the rolling adaptive pool
+     * while keeping the initial enrollment anchors intact so the voiceprint never drifts.
+     */
+    fun adaptProfile(profile: EnrolledVoiceProfile, newUtterance: ExtractedUtterance): EnrolledVoiceProfile {
+        val anchorsCount = profile.anchorCount.coerceIn(1, profile.samples.size)
+        val anchors = profile.samples.take(anchorsCount)
+        val existingAdaptive = profile.samples.drop(anchorsCount)
+
+        // Skip near-identical embeddings so the adaptive pool captures genuine acoustic variety
+        val maxExistingCos = profile.samples.maxOfOrNull { cosineSimilarity(it, newUtterance.embedding) } ?: 0f
+        if (maxExistingCos >= 0.985f && existingAdaptive.isNotEmpty()) {
+            return profile
+        }
+
+        val updatedAdaptive = (existingAdaptive + newUtterance.embedding).takeLast(MAX_ADAPTIVE_SAMPLES)
+        val combinedSamples = anchors + updatedAdaptive
+
+        val nextMedianPitch = if (profile.medianPitchHz > 0f && newUtterance.medianPitchHz > 0f) {
+            (profile.medianPitchHz * 0.85f) + (newUtterance.medianPitchHz * 0.15f)
+        } else {
+            max(profile.medianPitchHz, newUtterance.medianPitchHz)
+        }
+
+        return recomputeProfileStats(
+            samples = combinedSamples,
+            medianPitchHz = nextMedianPitch,
+            pitchStdHz = profile.pitchStdHz,
+            anchorCount = anchorsCount
+        )
+    }
+
+    private fun recomputeProfileStats(
+        samples: List<FloatArray>,
+        medianPitchHz: Float,
+        pitchStdHz: Float,
+        anchorCount: Int
+    ): EnrolledVoiceProfile {
+        val dim = samples.first().size
+        val mean = FloatArray(dim)
+        val std = FloatArray(dim)
+
+        for (s in samples) {
+            for (i in 0 until dim) mean[i] += s[i]
+        }
+        val n = samples.size.toFloat()
+        for (i in 0 until dim) mean[i] /= n
+
+        for (s in samples) {
+            for (i in 0 until dim) {
+                val d = s[i] - mean[i]
+                std[i] += d * d
+            }
+        }
+        for (i in 0 until dim) {
+            std[i] = sqrt(std[i] / max(1f, n)).coerceAtLeast(STD_FLOOR)
+        }
+        normalizeL2(mean)
 
         return EnrolledVoiceProfile(
             meanVec = mean,
             stdVec = std,
-            samples = utterances.map { it.embedding },
-            medianPitchHz = medPitch,
-            pitchStdHz = pitchStd.coerceIn(10f, 35f)
+            samples = samples,
+            medianPitchHz = medianPitchHz,
+            pitchStdHz = pitchStdHz,
+            anchorCount = anchorCount.coerceIn(1, samples.size)
         )
     }
 
@@ -305,32 +357,36 @@ object SpeakerVerifier {
         profile: EnrolledVoiceProfile,
         candidatePcm16Le: ByteArray,
         hasFallbackPin: Boolean,
-        strictDeviceAudioMode: Boolean = false
+        strictDeviceAudioMode: Boolean = false,
+        sensitivity: Float = DEFAULT_SENSITIVITY
     ): VoiceMatchResult {
         val utt = extractUtterance(candidatePcm16Le)
             ?: return if (strictDeviceAudioMode) {
                 VoiceMatchResult.StrangerRejected(0f, "unclear audio")
             } else if (hasFallbackPin) {
-                VoiceMatchResult.BorderlineNoisy(0f)
+                VoiceMatchResult.BorderlineNoisy(0f, null)
             } else {
                 VoiceMatchResult.StrangerRejected(0f, "voice unclear")
             }
 
         val confidence = scoreCandidate(profile, utt)
         val isNoisy = utt.snrApprox < 3.6f
+        val verifyThresh = verifyThreshold(sensitivity)
+        val borderlineThresh = borderlineThreshold(sensitivity)
+        val strictMediaThresh = (verifyThresh + 0.16f).coerceIn(0.72f, 0.84f)
 
         if (strictDeviceAudioMode) {
-            return if (confidence >= STRONG_DEVICE_MEDIA_CONFIDENCE) {
-                VoiceMatchResult.Verified(confidence)
+            return if (confidence >= strictMediaThresh) {
+                VoiceMatchResult.Verified(confidence, utt)
             } else {
                 VoiceMatchResult.StrangerRejected(confidence, "device audio mismatch")
             }
         }
 
         return when {
-            confidence >= VERIFY_CONFIDENCE_THRESHOLD -> VoiceMatchResult.Verified(confidence)
-            hasFallbackPin && isNoisy && confidence >= NOISY_BORDERLINE_THRESHOLD ->
-                VoiceMatchResult.BorderlineNoisy(confidence)
+            confidence >= verifyThresh -> VoiceMatchResult.Verified(confidence, utt)
+            hasFallbackPin && confidence >= borderlineThresh && (isNoisy || confidence >= borderlineThresh + 0.05f) ->
+                VoiceMatchResult.BorderlineNoisy(confidence, utt)
             else ->
                 VoiceMatchResult.StrangerRejected(confidence, "access denied")
         }
@@ -340,32 +396,27 @@ object SpeakerVerifier {
         val cand = utt.embedding
         val meanCos = cosineSimilarity(profile.meanVec, cand)
         val maxSampleCos = profile.samples.maxOfOrNull { cosineSimilarity(it, cand) } ?: meanCos
-        val cosScore = (0.45f * meanCos + 0.55f * maxSampleCos).coerceIn(-1f, 1f)
+        val cosScore = (0.40f * meanCos + 0.60f * maxSampleCos).coerceIn(-1f, 1f)
 
-        // Diagonal Mahalanobis / Z-score distance across enrollment variance
         var zSqSum = 0.0
         for (i in cand.indices) {
-            val sigma = max(profile.stdVec.getOrElse(i) { 0.04f }, 0.032f)
+            val sigma = max(profile.stdVec.getOrElse(i) { STD_FLOOR }, STD_FLOOR)
             val z = (cand[i] - profile.meanVec[i]) / sigma
-            zSqSum += min(z * z.toDouble(), 25.0)
+            zSqSum += min(z * z.toDouble(), 20.0)
         }
         val rmsZ = sqrt(zSqSum / cand.size).toFloat()
 
-        // Semitone pitch delta check
         val semitoneDiff = if (profile.medianPitchHz > 0f && utt.medianPitchHz > 0f) {
             abs(12.0 * ln((utt.medianPitchHz / profile.medianPitchHz).toDouble()) / ln(2.0)).toFloat()
         } else {
             0f
         }
 
-        // Convert metrics into a smooth calibrated confidence in [0f, 1f]:
-        // Owner typically: cosScore ~ 0.91-0.98, rmsZ ~ 0.8-1.6, semitoneDiff <= 3.0
-        // Stranger typically: cosScore ~ 0.72-0.89, rmsZ ~ 2.1-4.5, semitoneDiff >= 3.5
-        val cosComponent = ((cosScore - 0.78f) / (0.96f - 0.78f)).coerceIn(0f, 1f)
-        val zComponent = exp(-0.42 * max(0.0, rmsZ - 0.95)).toFloat().coerceIn(0f, 1f)
-        val pitchComponent = exp(-0.22 * max(0.0, semitoneDiff - 2.2)).toFloat().coerceIn(0f, 1f)
+        val cosComponent = ((cosScore - 0.70f) / (0.95f - 0.70f)).coerceIn(0f, 1f)
+        val zComponent = exp(-0.24 * max(0.0, rmsZ - 1.15)).toFloat().coerceIn(0f, 1f)
+        val pitchComponent = exp(-0.15 * max(0.0, semitoneDiff - 3.2)).toFloat().coerceIn(0f, 1f)
 
-        return (0.35f * cosComponent + 0.40f * zComponent + 0.25f * pitchComponent).coerceIn(0f, 1f)
+        return (0.48f * cosComponent + 0.32f * zComponent + 0.20f * pitchComponent).coerceIn(0f, 1f)
     }
 
     private fun isolateLatestWakeBurst(frameRms: FloatArray, threshold: Float): List<Int> {

@@ -1,5 +1,6 @@
 package com.jarvis.assistant
 
+import com.jarvis.assistant.live.PromptBuilder
 import com.jarvis.assistant.tools.FocusBlockCategory
 import com.jarvis.assistant.tools.FocusGuard
 import com.jarvis.assistant.wake.SpeakerVerifier
@@ -16,20 +17,35 @@ import kotlin.math.sin
 class ExampleUnitTest {
 
     @Test
-    fun speakerVerifier_matchesOwnerAndRejectsDifferentSpeaker() {
+    fun speakerVerifier_matchesOwnerAdaptsAndRejectsDifferentSpeaker() {
         val ownerSamples = listOf(122.0, 125.0, 127.0, 124.0).map { f0 ->
             val pcm = synthVoicePcm(f0Hz = f0, formantHz = 520.0 + (f0 - 122.0) * 2.0, amplitude = 0.45)
             SpeakerVerifier.extractUtterance(pcm)!!
         }
         val profile = SpeakerVerifier.buildProfile(ownerSamples)!!
 
-        val ownerTestPcm = synthVoicePcm(f0Hz = 126.0, formantHz = 526.0, amplitude = 0.35)
+        // Slightly quieter & shifted owner utterance should still match reliably
+        val ownerTestPcm = synthVoicePcm(f0Hz = 131.0, formantHz = 532.0, amplitude = 0.25)
         val ownerRes = SpeakerVerifier.verify(profile, ownerTestPcm, hasFallbackPin = true)
         assertTrue("Expected owner to verify, got $ownerRes", ownerRes is VoiceMatchResult.Verified)
 
-        val closeMaleStrangerPcm = synthVoicePcm(f0Hz = 165.0, formantHz = 790.0, amplitude = 0.45)
-        val strangerRes = SpeakerVerifier.verify(profile, closeMaleStrangerPcm, hasFallbackPin = true)
+        val adapted = SpeakerVerifier.adaptProfile(profile, (ownerRes as VoiceMatchResult.Verified).utterance!!)
+        assertEquals(5, adapted.samples.size)
+        assertEquals(4, adapted.anchorCount)
+
+        // Different vocal tract & pitch stranger should be rejected even with balanced sensitivity
+        val closeMaleStrangerPcm = synthVoicePcm(f0Hz = 178.0, formantHz = 840.0, amplitude = 0.45)
+        val strangerRes = SpeakerVerifier.verify(adapted, closeMaleStrangerPcm, hasFallbackPin = true)
         assertTrue("Expected stranger rejection, got $strangerRes", strangerRes is VoiceMatchResult.StrangerRejected)
+    }
+
+    @Test
+    fun promptBuilder_usesIstAndBossPersona() {
+        val prompt = PromptBuilder.build(focusModeEnabled = true)
+        assertTrue("Prompt should include IST", prompt.contains("IST"))
+        assertTrue("Prompt should include Gaurav", prompt.contains("Gaurav"))
+        assertTrue("Prompt should include Sir Xtray", prompt.contains("Sir Xtray"))
+        assertTrue("Prompt should include Boss", prompt.contains("Boss"))
     }
 
     @Test

@@ -101,6 +101,8 @@ class JarvisController private constructor(context: Context) {
     private var serviceActive = false
     @Volatile
     private var pendingPinWakePhrase: String? = null
+    @Volatile
+    private var pendingPinUtterance: ExtractedUtterance? = null
     private var errorClearJob: Job? = null
     private var pinTimeoutJob: Job? = null
 
@@ -166,6 +168,10 @@ class JarvisController private constructor(context: Context) {
         prefs.setVoiceAuthEnabled(enabled)
     }
 
+    fun setVoiceAuthSensitivity(sensitivity: Float) {
+        prefs.setVoiceAuthSensitivity(sensitivity)
+    }
+
     fun clearVoiceAuth() {
         prefs.clearVoiceprint()
     }
@@ -221,15 +227,18 @@ class JarvisController private constructor(context: Context) {
 
             _uiState.update { it.copy(isRecordingSample = false, enrollingSampleLevel = 0f) }
 
+            val sensitivity = prefs.getVoiceAuthSensitivity()
+            val verifyThresh = SpeakerVerifier.verifyThreshold(sensitivity)
             val verdict = if (utt == null) {
                 "too quiet — speak clearly"
             } else {
                 val conf = SpeakerVerifier.scoreCandidate(profile, utt)
                 val pct = (conf * 100f).roundToInt().coerceIn(0, 100)
-                if (conf >= 0.66f) {
-                    "matched owner ($pct%)"
+                val needPct = (verifyThresh * 100f).roundToInt().coerceIn(0, 100)
+                if (conf >= verifyThresh) {
+                    "matched gaurav ($pct% · need $needPct%)"
                 } else {
-                    "not matched ($pct%)"
+                    "not matched ($pct% · need $needPct%)"
                 }
             }
 
@@ -258,10 +267,18 @@ class JarvisController private constructor(context: Context) {
             return false
         }
         val phrase = pendingPinWakePhrase ?: "Hey Jarvis"
+        val confirmedUtt = pendingPinUtterance
         pendingPinWakePhrase = null
+        pendingPinUtterance = null
         pinTimeoutJob?.cancel()
         _uiState.update { it.copy(pinChallengeActive = false) }
         micExecutor.execute {
+            if (confirmedUtt != null) {
+                prefs.getVoiceProfile()?.let { existing ->
+                    val adapted = SpeakerVerifier.adaptProfile(existing, confirmedUtt)
+                    prefs.saveVoiceProfile(adapted)
+                }
+            }
             launchLiveSessionLocked(phrase)
         }
         return true
@@ -269,6 +286,7 @@ class JarvisController private constructor(context: Context) {
 
     fun cancelPinChallenge() {
         pendingPinWakePhrase = null
+        pendingPinUtterance = null
         pinTimeoutJob?.cancel()
         _uiState.update { it.copy(pinChallengeActive = false) }
         syncWakeWordState()
@@ -277,6 +295,7 @@ class JarvisController private constructor(context: Context) {
     fun openFallbackPinIfAvailable() {
         if (!prefs.hasFallbackPin() || liveSession != null) return
         pendingPinWakePhrase = "Hey Jarvis"
+        pendingPinUtterance = null
         triggerPinChallenge("Hey Jarvis", "enter fallback pin")
     }
 
@@ -353,6 +372,7 @@ class JarvisController private constructor(context: Context) {
 
             val profile = prefs.getVoiceProfile()
             val voiceAuthActive = prefs.isVoiceAuthEnabled() && profile != null
+            val sensitivity = prefs.getVoiceAuthSensitivity()
 
             // Guard against videos/system sound played from the phone's own speaker
             if (event.speakerPlaybackActiveRecently) {
@@ -367,7 +387,8 @@ class JarvisController private constructor(context: Context) {
                     profile = profile!!,
                     candidatePcm16Le = event.recentPcm16k,
                     hasFallbackPin = prefs.hasFallbackPin(),
-                    strictDeviceAudioMode = true
+                    strictDeviceAudioMode = true,
+                    sensitivity = sensitivity
                 )
                 if (deviceCheck !is VoiceMatchResult.Verified) {
                     if (serviceActive && prefs.isWakeWordEnabled()) {
@@ -379,18 +400,28 @@ class JarvisController private constructor(context: Context) {
 
             // Speaker authorization gate for live human callers
             if (voiceAuthActive) {
+                val activeProfile = profile!!
                 when (val result = SpeakerVerifier.verify(
-                    profile = profile!!,
+                    profile = activeProfile,
                     candidatePcm16Le = event.recentPcm16k,
                     hasFallbackPin = prefs.hasFallbackPin(),
-                    strictDeviceAudioMode = false
+                    strictDeviceAudioMode = false,
+                    sensitivity = sensitivity
                 )) {
                     is VoiceMatchResult.Verified -> {
-                        // Owner matched -> launch Gemini Live below.
+                        // Silently adapt voiceprint when owner matches with clean margin.
+                        val utt = result.utterance
+                        if (utt != null && result.confidence >= SpeakerVerifier.verifyThreshold(sensitivity) + 0.06f) {
+                            val adapted = SpeakerVerifier.adaptProfile(activeProfile, utt)
+                            if (adapted !== activeProfile) {
+                                prefs.saveVoiceProfile(adapted)
+                            }
+                        }
                     }
                     is VoiceMatchResult.BorderlineNoisy -> {
                         val pm = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
                         if (pm.isInteractive && prefs.hasFallbackPin()) {
+                            pendingPinUtterance = result.utterance
                             triggerPinChallenge(event.phrase, "noisy background — enter pin")
                             return@execute
                         }
@@ -400,7 +431,7 @@ class JarvisController private constructor(context: Context) {
                         return@execute
                     }
                     is VoiceMatchResult.StrangerRejected -> {
-                        showTransientError("not owner · access denied")
+                        showTransientError("not boss · access denied")
                         sarcasticResponder.speakRejectionSync()
                         if (serviceActive && prefs.isWakeWordEnabled()) {
                             startWakeWordInternal()

@@ -24,6 +24,7 @@ data class JarvisSettingsState(
     val batteryPromptShown: Boolean = false,
     val voiceAuthEnabled: Boolean = false,
     val voiceEnrolledCount: Int = 0,
+    val voiceAuthSensitivity: Float = com.jarvis.assistant.wake.SpeakerVerifier.DEFAULT_SENSITIVITY,
     val hasFallbackPin: Boolean = false,
     val focusModeEnabled: Boolean = false
 )
@@ -121,6 +122,16 @@ class JarvisPreferences(context: Context) {
         refresh()
     }
 
+    fun getVoiceAuthSensitivity(): Float = uiPrefs.getFloat(
+        KEY_VOICE_AUTH_SENSITIVITY,
+        com.jarvis.assistant.wake.SpeakerVerifier.DEFAULT_SENSITIVITY
+    ).coerceIn(0f, 1f)
+
+    fun setVoiceAuthSensitivity(sensitivity: Float) {
+        uiPrefs.edit().putFloat(KEY_VOICE_AUTH_SENSITIVITY, sensitivity.coerceIn(0f, 1f)).apply()
+        refresh()
+    }
+
     fun saveVoiceProfile(profile: com.jarvis.assistant.wake.EnrolledVoiceProfile) {
         val obj = JsonObject().apply {
             add("mean", com.google.gson.JsonArray().apply { profile.meanVec.forEach { add(it) } })
@@ -132,6 +143,7 @@ class JarvisPreferences(context: Context) {
             })
             addProperty("medianPitchHz", profile.medianPitchHz)
             addProperty("pitchStdHz", profile.pitchStdHz)
+            addProperty("anchorCount", profile.anchorCount)
         }
         securePrefs.edit()
             .putString(KEY_VOICEPRINT_PROFILE, obj.toString())
@@ -151,8 +163,16 @@ class JarvisPreferences(context: Context) {
             }
             val medPitch = obj.get("medianPitchHz")?.asFloat ?: 0f
             val pitchStd = obj.get("pitchStdHz")?.asFloat ?: 18f
+            val anchorCount = obj.get("anchorCount")?.asInt ?: samples.size
             if (mean.isEmpty() || std.size != mean.size || samples.isEmpty()) null
-            else com.jarvis.assistant.wake.EnrolledVoiceProfile(mean, std, samples, medPitch, pitchStd)
+            else com.jarvis.assistant.wake.EnrolledVoiceProfile(
+                meanVec = mean,
+                stdVec = std,
+                samples = samples,
+                medianPitchHz = medPitch,
+                pitchStdHz = pitchStd,
+                anchorCount = anchorCount.coerceIn(1, samples.size)
+            )
         }.getOrNull()
     }
 
@@ -278,6 +298,7 @@ class JarvisPreferences(context: Context) {
             batteryPromptShown = hasShownBatteryPrompt(),
             voiceAuthEnabled = isVoiceAuthEnabled(),
             voiceEnrolledCount = getVoiceSampleCount(),
+            voiceAuthSensitivity = getVoiceAuthSensitivity(),
             hasFallbackPin = hasFallbackPin(),
             focusModeEnabled = isFocusModeEnabled()
         )
@@ -293,6 +314,7 @@ class JarvisPreferences(context: Context) {
         private const val KEY_BATTERY_PROMPT_SHOWN = "battery_prompt_shown"
         private const val KEY_APP_ALIASES = "custom_app_aliases"
         private const val KEY_VOICE_AUTH_ENABLED = "voice_auth_enabled"
+        private const val KEY_VOICE_AUTH_SENSITIVITY = "voice_auth_sensitivity"
         private const val KEY_VOICEPRINT_VECTOR_LEGACY = "voiceprint_vector"
         private const val KEY_VOICEPRINT_PROFILE = "voiceprint_profile_v2"
         private const val KEY_VOICE_SAMPLE_COUNT = "voice_sample_count"

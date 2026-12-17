@@ -23,6 +23,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -436,6 +438,7 @@ fun VoiceAuthView(
     isRecordingSample: Boolean,
     enrollingLevel: Float,
     onToggleVoiceAuth: (Boolean) -> Unit,
+    onSensitivityChange: (Float) -> Unit,
     onCaptureSample: (((com.jarvis.assistant.wake.ExtractedUtterance?) -> Unit) -> Unit),
     onCompleteEnrollment: (List<com.jarvis.assistant.wake.ExtractedUtterance>, String?) -> Boolean,
     onTestVoiceMatch: (((String) -> Unit) -> Unit),
@@ -524,17 +527,75 @@ fun VoiceAuthView(
                 )
             }
             HorizontalDivider(thickness = hairline, color = colors.divider)
+            val needPct = (com.jarvis.assistant.wake.SpeakerVerifier.verifyThreshold(settings.voiceAuthSensitivity) * 100f)
+                .toInt()
+                .coerceIn(0, 100)
+            val modeLabel = when {
+                settings.voiceAuthSensitivity < 0.35f -> "strict ($needPct%)"
+                settings.voiceAuthSensitivity <= 0.72f -> "balanced ($needPct%)"
+                else -> "forgiving ($needPct%)"
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 16.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "match sensitivity",
+                        style = TextStyle(
+                            fontFamily = FontFamily.SansSerif,
+                            fontWeight = FontWeight.Light,
+                            fontSize = 16.sp,
+                            color = colors.primary
+                        )
+                    )
+                    Text(
+                        text = modeLabel,
+                        style = StatusMonoStyle,
+                        color = colors.secondary,
+                        modifier = Modifier.testTag("voice_auth_sensitivity_label")
+                    )
+                }
+                Slider(
+                    value = settings.voiceAuthSensitivity,
+                    onValueChange = { onSensitivityChange(it) },
+                    valueRange = 0f..1f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = colors.primary,
+                        activeTrackColor = colors.primary,
+                        inactiveTrackColor = colors.divider,
+                        activeTickColor = colors.primary,
+                        inactiveTickColor = colors.divider
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("voice_auth_sensitivity_slider")
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(text = "strict", style = StatusMonoStyle, color = colors.secondary)
+                    Text(text = "forgiving", style = StatusMonoStyle, color = colors.secondary)
+                }
+            }
+            HorizontalDivider(thickness = hairline, color = colors.divider)
             Spacer(modifier = Modifier.height(24.dp))
         }
 
         Text(
-            text = "enroll voiceprint ($requiredCount samples)",
+            text = "enroll voiceprint ($requiredCount samples · adaptive ${settings.voiceEnrolledCount})",
             style = StatusMonoStyle,
             color = colors.secondary
         )
         Spacer(modifier = Modifier.height(10.dp))
         Text(
-            text = "Tap record and say \"Hey Jarvis\" naturally each time. Only your enrolled voice wakes Jarvis; strangers get a sarcastic reply and noisy rooms fall back to your 4-digit PIN.",
+            text = "Tap record and say \"Hey Jarvis\" naturally each time. Jarvis auto-adapts to Gaurav's voice over time, falls back to PIN in noisy rooms, and warns intruders in Hinglish & Mandarin.",
             style = TextStyle(
                 fontFamily = FontFamily.SansSerif,
                 fontWeight = FontWeight.Light,

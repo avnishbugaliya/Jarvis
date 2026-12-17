@@ -130,7 +130,7 @@ class LiveVoiceSession(
         if (ended.get()) return
         setupCompleted.set(false)
         val systemPrompt = PromptBuilder.build(
-            userName = null,
+            userName = "Gaurav (Sir Xtray)",
             language = "auto",
             appAliases = prefs.getAppAliases(),
             focusModeEnabled = prefs.isFocusModeEnabled()

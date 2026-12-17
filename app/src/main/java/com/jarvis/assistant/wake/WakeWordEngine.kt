@@ -82,6 +82,8 @@ class WakeWordEngine(private val context: Context) {
                 val buffer = ByteArray(READ_BYTES)
                 var lastPlaybackCheckMs = 0L
                 var lastSpeakerPlaybackActiveMs = 0L
+                var lastPartialCheckMs = 0L
+                var wakePhraseCandidatePcm: ByteArray? = null
 
                 while (running.get()) {
                     val bytesRead = record.read(buffer, 0, buffer.size)
@@ -103,20 +105,28 @@ class WakeWordEngine(private val context: Context) {
 
                     ring.write(buffer, bytesRead)
 
-                    // Ignore partialResult completely; only evaluate finalized recognizer output.
                     val isFinal = rec.acceptWaveForm(buffer, bytesRead)
                     if (isFinal) {
                         val phrase = extractMatchedPhrase(rec.result)
                         if (phrase != null && running.get()) {
-                            val recentAudioPlayed = (System.currentTimeMillis() - lastSpeakerPlaybackActiveMs) <= PLAYBACK_GUARD_WINDOW_MS
+                            val recentAudioPlayed =
+                                (System.currentTimeMillis() - lastSpeakerPlaybackActiveMs) <= PLAYBACK_GUARD_WINDOW_MS
+                            val alignedPcm = wakePhraseCandidatePcm ?: ring.snapshot()
+                            wakePhraseCandidatePcm = null
                             onWakeDetected(
                                 WakeDetectionEvent(
                                     phrase = phrase,
-                                    recentPcm16k = ring.snapshot(),
+                                    recentPcm16k = alignedPcm,
                                     speakerPlaybackActiveRecently = recentAudioPlayed
                                 )
                             )
                             break
+                        }
+                        wakePhraseCandidatePcm = null
+                    } else if (wakePhraseCandidatePcm == null && now - lastPartialCheckMs >= 90L) {
+                        lastPartialCheckMs = now
+                        if (extractMatchedPhrase(rec.partialResult) != null) {
+                            wakePhraseCandidatePcm = ring.snapshot()
                         }
                     }
                 }
@@ -291,7 +301,7 @@ class WakeWordEngine(private val context: Context) {
         private const val SAMPLE_RATE = 16000
         private const val SAMPLE_RATE_F = 16000f
         private const val READ_BYTES = 1600 // 50 ms chunks at 16 kHz mono 16-bit PCM
-        private const val RING_BUFFER_BYTES = SAMPLE_RATE * 2 * 32 / 10 // 3.2 seconds PCM
+        private const val RING_BUFFER_BYTES = SAMPLE_RATE * 2 * 26 / 10 // 2.6 seconds PCM
         private const val PLAYBACK_GUARD_WINDOW_MS = 2600L
         private const val GRAMMAR_JSON = """["hey jarvis","ok jarvis","jarvis","[unk]"]"""
     }
