@@ -68,8 +68,9 @@ fun SettingsScreen(
     onToggleWakeWord: (Boolean) -> Unit,
     onToggleTheme: (Boolean) -> Unit,
     onToggleVoiceAuth: (Boolean) -> Unit,
-    onCaptureVoiceSample: (((FloatArray?) -> Unit) -> Unit),
-    onCompleteVoiceEnrollment: (List<FloatArray>, String?) -> Boolean,
+    onCaptureVoiceSample: (((com.jarvis.assistant.wake.ExtractedUtterance?) -> Unit) -> Unit),
+    onCompleteVoiceEnrollment: (List<com.jarvis.assistant.wake.ExtractedUtterance>, String?) -> Boolean,
+    onTestVoiceMatch: (((String) -> Unit) -> Unit),
     onClearVoiceAuth: () -> Unit,
     onToggleFocusMode: (Boolean) -> Unit,
     onBack: () -> Unit
@@ -132,6 +133,7 @@ fun SettingsScreen(
                     onToggleVoiceAuth = onToggleVoiceAuth,
                     onCaptureSample = onCaptureVoiceSample,
                     onCompleteEnrollment = onCompleteVoiceEnrollment,
+                    onTestVoiceMatch = onTestVoiceMatch,
                     onClearVoiceAuth = onClearVoiceAuth,
                     onBack = { subPage = SettingsSubPage.MAIN }
                 )

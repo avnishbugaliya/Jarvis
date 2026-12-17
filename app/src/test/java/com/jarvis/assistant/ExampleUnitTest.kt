@@ -16,20 +16,20 @@ import kotlin.math.sin
 class ExampleUnitTest {
 
     @Test
-    fun speakerVerifier_matchesSameVoiceAndGatesDifferentVoice() {
-        val ownerPcm1 = synthVoicePcm(f0Hz = 125.0, formantHz = 520.0, amplitude = 0.45)
-        val ownerPcm2 = synthVoicePcm(f0Hz = 128.0, formantHz = 530.0, amplitude = 0.35)
-        val strangerPcm = synthVoicePcm(f0Hz = 235.0, formantHz = 1150.0, amplitude = 0.45)
+    fun speakerVerifier_matchesOwnerAndRejectsDifferentSpeaker() {
+        val ownerSamples = listOf(122.0, 125.0, 127.0, 124.0).map { f0 ->
+            val pcm = synthVoicePcm(f0Hz = f0, formantHz = 520.0 + (f0 - 122.0) * 2.0, amplitude = 0.45)
+            SpeakerVerifier.extractUtterance(pcm)!!
+        }
+        val profile = SpeakerVerifier.buildProfile(ownerSamples)!!
 
-        val emb1 = SpeakerVerifier.extractEmbedding(ownerPcm1)!!.first
-        val emb2 = SpeakerVerifier.extractEmbedding(ownerPcm2)!!.first
-        val centroid = SpeakerVerifier.buildCentroid(listOf(emb1, emb2))!!
+        val ownerTestPcm = synthVoicePcm(f0Hz = 126.0, formantHz = 526.0, amplitude = 0.35)
+        val ownerRes = SpeakerVerifier.verify(profile, ownerTestPcm, hasFallbackPin = true)
+        assertTrue("Expected owner to verify, got $ownerRes", ownerRes is VoiceMatchResult.Verified)
 
-        val ownerRes = SpeakerVerifier.verify(centroid, ownerPcm2, hasFallbackPin = true)
-        assertTrue(ownerRes is VoiceMatchResult.Verified)
-
-        val strangerRes = SpeakerVerifier.verify(centroid, strangerPcm, hasFallbackPin = true)
-        assertTrue(strangerRes is VoiceMatchResult.NeedsPinFallback)
+        val closeMaleStrangerPcm = synthVoicePcm(f0Hz = 165.0, formantHz = 790.0, amplitude = 0.45)
+        val strangerRes = SpeakerVerifier.verify(profile, closeMaleStrangerPcm, hasFallbackPin = true)
+        assertTrue("Expected stranger rejection, got $strangerRes", strangerRes is VoiceMatchResult.StrangerRejected)
     }
 
     @Test

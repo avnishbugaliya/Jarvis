@@ -7,11 +7,18 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Process
 import com.google.gson.JsonParser
+import com.jarvis.assistant.audio.DeviceAudioMonitor
 import com.jarvis.assistant.data.JarvisConstants
 import org.vosk.Model
 import org.vosk.Recognizer
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
+
+data class WakeDetectionEvent(
+    val phrase: String,
+    val recentPcm16k: ByteArray,
+    val speakerPlaybackActiveRecently: Boolean
+)
 
 class WakeWordEngine(private val context: Context) {
 
@@ -23,7 +30,7 @@ class WakeWordEngine(private val context: Context) {
     private var workerThread: Thread? = null
 
     fun start(
-        onWakeDetected: (phrase: String, recentPcm16k: ByteArray) -> Unit,
+        onWakeDetected: (WakeDetectionEvent) -> Unit,
         onError: (String) -> Unit
     ): Boolean {
         synchronized(lock) {
@@ -73,6 +80,9 @@ class WakeWordEngine(private val context: Context) {
             val thread = Thread({
                 Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
                 val buffer = ByteArray(READ_BYTES)
+                var lastPlaybackCheckMs = 0L
+                var lastSpeakerPlaybackActiveMs = 0L
+
                 while (running.get()) {
                     val bytesRead = record.read(buffer, 0, buffer.size)
                     if (bytesRead <= 0) {
@@ -83,6 +93,14 @@ class WakeWordEngine(private val context: Context) {
                         continue
                     }
 
+                    val now = System.currentTimeMillis()
+                    if (now - lastPlaybackCheckMs >= 100L) {
+                        lastPlaybackCheckMs = now
+                        if (DeviceAudioMonitor.isSpeakerPlaybackActive(context)) {
+                            lastSpeakerPlaybackActiveMs = now
+                        }
+                    }
+
                     ring.write(buffer, bytesRead)
 
                     // Ignore partialResult completely; only evaluate finalized recognizer output.
@@ -90,7 +108,14 @@ class WakeWordEngine(private val context: Context) {
                     if (isFinal) {
                         val phrase = extractMatchedPhrase(rec.result)
                         if (phrase != null && running.get()) {
-                            onWakeDetected(phrase, ring.snapshot())
+                            val recentAudioPlayed = (System.currentTimeMillis() - lastSpeakerPlaybackActiveMs) <= PLAYBACK_GUARD_WINDOW_MS
+                            onWakeDetected(
+                                WakeDetectionEvent(
+                                    phrase = phrase,
+                                    recentPcm16k = ring.snapshot(),
+                                    speakerPlaybackActiveRecently = recentAudioPlayed
+                                )
+                            )
                             break
                         }
                     }
@@ -104,13 +129,14 @@ class WakeWordEngine(private val context: Context) {
     }
 
     /**
-     * Captures a ~2.2s enrollment sample synchronously while exclusive mic ownership is held.
+     * Captures a ~2.4s enrollment or verification sample synchronously while holding mic mutex.
      */
     @SuppressLint("MissingPermission")
-    fun captureEnrollmentSample(
-        durationMs: Long = 2200L,
+    fun captureSpeechSample(
+        durationMs: Long = 2400L,
+        requireWakeWord: Boolean = true,
         onLevel: (Float) -> Unit
-    ): ByteArray? {
+    ): ExtractedUtterance? {
         val minBuf = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
@@ -123,7 +149,7 @@ class WakeWordEngine(private val context: Context) {
         val buffer = ByteArray(READ_BYTES)
         val targetBytes = ((SAMPLE_RATE * 2 * durationMs) / 1000L).toInt()
 
-        return try {
+        try {
             while (out.size() < targetBytes) {
                 val read = record.read(buffer, 0, buffer.size)
                 if (read <= 0) break
@@ -131,16 +157,32 @@ class WakeWordEngine(private val context: Context) {
                 onLevel(computeRms(buffer, read))
             }
             onLevel(0f)
-            out.toByteArray()
         } finally {
             runCatching { record.stop() }
             runCatching { record.release() }
         }
+
+        val pcm = out.toByteArray()
+        if (requireWakeWord) {
+            val recognizedWake = runCatching {
+                val model = VoskModelLoader.loadModel(context)
+                val rec = Recognizer(model, SAMPLE_RATE_F, GRAMMAR_JSON)
+                try {
+                    rec.acceptWaveForm(pcm, pcm.size)
+                    extractMatchedPhrase(rec.finalResult) != null
+                } finally {
+                    rec.close()
+                }
+            }.getOrDefault(true)
+            if (!recognizedWake) return null
+        }
+
+        return SpeakerVerifier.extractUtterance(pcm)
     }
 
     /**
      * Synchronously stops and releases AudioRecord and closes Recognizer
-     * so LiveVoiceSession or enrollment never contends for microphone ownership.
+     * so LiveVoiceSession, enrollment, or TTS replies never contend with WakeWordEngine.
      */
     fun stopSync() {
         synchronized(lock) {
@@ -249,7 +291,8 @@ class WakeWordEngine(private val context: Context) {
         private const val SAMPLE_RATE = 16000
         private const val SAMPLE_RATE_F = 16000f
         private const val READ_BYTES = 1600 // 50 ms chunks at 16 kHz mono 16-bit PCM
-        private const val RING_BUFFER_BYTES = SAMPLE_RATE * 2 * 22 / 10 // 2.2 seconds PCM
+        private const val RING_BUFFER_BYTES = SAMPLE_RATE * 2 * 32 / 10 // 3.2 seconds PCM
+        private const val PLAYBACK_GUARD_WINDOW_MS = 2600L
         private const val GRAMMAR_JSON = """["hey jarvis","ok jarvis","jarvis","[unk]"]"""
     }
 }

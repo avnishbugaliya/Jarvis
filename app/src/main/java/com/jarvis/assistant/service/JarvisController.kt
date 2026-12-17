@@ -8,14 +8,17 @@ import android.os.PowerManager
 import androidx.core.content.ContextCompat
 import com.jarvis.assistant.MainActivity
 import com.jarvis.assistant.audio.FocusAudioPlayer
+import com.jarvis.assistant.audio.SarcasticResponder
 import com.jarvis.assistant.data.JarvisPreferences
 import com.jarvis.assistant.data.JarvisSettingsState
 import com.jarvis.assistant.live.LiveVoiceSession
 import com.jarvis.assistant.live.VoicePreviewPlayer
 import com.jarvis.assistant.tools.ToolDispatcher
 import com.jarvis.assistant.ui.orb.OrbState
+import com.jarvis.assistant.wake.ExtractedUtterance
 import com.jarvis.assistant.wake.SpeakerVerifier
 import com.jarvis.assistant.wake.VoiceMatchResult
+import com.jarvis.assistant.wake.WakeDetectionEvent
 import com.jarvis.assistant.wake.WakeWordEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,6 +31,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.concurrent.Executors
+import kotlin.math.roundToInt
 
 data class JarvisUiState(
     val orbState: OrbState = OrbState.STANDBY,
@@ -72,6 +76,7 @@ class JarvisController private constructor(context: Context) {
     private val micExecutor = Executors.newSingleThreadExecutor()
 
     private val wakeWordEngine = WakeWordEngine(appContext)
+    private val sarcasticResponder = SarcasticResponder(appContext)
     private val toolDispatcher = ToolDispatcher(
         context = appContext,
         prefs = prefs,
@@ -154,7 +159,7 @@ class JarvisController private constructor(context: Context) {
     }
 
     fun setVoiceAuthEnabled(enabled: Boolean) {
-        if (enabled && prefs.getVoiceprint() == null) {
+        if (enabled && prefs.getVoiceProfile() == null) {
             showTransientError("enroll voice first")
             return
         }
@@ -165,7 +170,7 @@ class JarvisController private constructor(context: Context) {
         prefs.clearVoiceprint()
     }
 
-    fun startVoiceSampleCapture(onResult: (FloatArray?) -> Unit) {
+    fun startVoiceSampleCapture(onResult: (ExtractedUtterance?) -> Unit) {
         if (!hasMicPermission()) {
             showTransientError("mic permission needed")
             onResult(null)
@@ -175,28 +180,74 @@ class JarvisController private constructor(context: Context) {
             wakeWordEngine.stopSync()
             _uiState.update { it.copy(isRecordingSample = true, enrollingSampleLevel = 0f) }
 
-            val pcm = wakeWordEngine.captureEnrollmentSample(durationMs = 2200L) { lvl ->
+            val utterance = wakeWordEngine.captureSpeechSample(
+                durationMs = 2400L,
+                requireWakeWord = true
+            ) { lvl ->
                 _uiState.update { it.copy(enrollingSampleLevel = lvl) }
             }
 
             _uiState.update { it.copy(isRecordingSample = false, enrollingSampleLevel = 0f) }
 
-            val embedding = pcm?.let { SpeakerVerifier.extractEmbedding(it)?.first }
             if (serviceActive && prefs.isWakeWordEnabled() && liveSession == null) {
                 startWakeWordInternal()
             }
             scope.launch {
-                onResult(embedding)
+                onResult(utterance)
             }
         }
     }
 
-    fun completeVoiceEnrollment(embeddings: List<FloatArray>, pin: String?): Boolean {
-        val centroid = SpeakerVerifier.buildCentroid(embeddings) ?: return false
+    fun testVoiceMatch(onResult: (String) -> Unit) {
+        val profile = prefs.getVoiceProfile()
+        if (profile == null) {
+            onResult("no voiceprint enrolled")
+            return
+        }
+        if (!hasMicPermission()) {
+            onResult("mic permission needed")
+            return
+        }
+        micExecutor.execute {
+            wakeWordEngine.stopSync()
+            _uiState.update { it.copy(isRecordingSample = true, enrollingSampleLevel = 0f) }
+
+            val utt = wakeWordEngine.captureSpeechSample(
+                durationMs = 2400L,
+                requireWakeWord = false
+            ) { lvl ->
+                _uiState.update { it.copy(enrollingSampleLevel = lvl) }
+            }
+
+            _uiState.update { it.copy(isRecordingSample = false, enrollingSampleLevel = 0f) }
+
+            val verdict = if (utt == null) {
+                "too quiet — speak clearly"
+            } else {
+                val conf = SpeakerVerifier.scoreCandidate(profile, utt)
+                val pct = (conf * 100f).roundToInt().coerceIn(0, 100)
+                if (conf >= 0.66f) {
+                    "matched owner ($pct%)"
+                } else {
+                    "not matched ($pct%)"
+                }
+            }
+
+            if (serviceActive && prefs.isWakeWordEnabled() && liveSession == null) {
+                startWakeWordInternal()
+            }
+            scope.launch {
+                onResult(verdict)
+            }
+        }
+    }
+
+    fun completeVoiceEnrollment(utterances: List<ExtractedUtterance>, pin: String?): Boolean {
+        val profile = SpeakerVerifier.buildProfile(utterances) ?: return false
         if (!pin.isNullOrBlank() && !prefs.setFallbackPin(pin)) {
             return false
         }
-        prefs.saveVoiceprint(centroid, embeddings.size)
+        prefs.saveVoiceProfile(profile)
         prefs.setVoiceAuthEnabled(true)
         return true
     }
@@ -223,6 +274,12 @@ class JarvisController private constructor(context: Context) {
         syncWakeWordState()
     }
 
+    fun openFallbackPinIfAvailable() {
+        if (!prefs.hasFallbackPin() || liveSession != null) return
+        pendingPinWakePhrase = "Hey Jarvis"
+        triggerPinChallenge("Hey Jarvis", "enter fallback pin")
+    }
+
     fun refreshAccessibilityStatus() {
         _uiState.update { it.copy(accessibilityEnabled = JarvisAccessibilityService.isConnected()) }
     }
@@ -233,7 +290,7 @@ class JarvisController private constructor(context: Context) {
     }
 
     fun showTransientError(message: String) {
-        val cleaned = message.trim().lowercase().take(48)
+        val cleaned = message.trim().lowercase().take(54)
         if (cleaned.isEmpty()) return
         errorClearJob?.cancel()
         _uiState.update { it.copy(transientError = cleaned) }
@@ -267,8 +324,8 @@ class JarvisController private constructor(context: Context) {
 
     private fun startWakeWordInternal() {
         wakeWordEngine.start(
-            onWakeDetected = { phrase, recentPcm ->
-                handleWakeWordHit(phrase, recentPcm)
+            onWakeDetected = { event ->
+                handleWakeWordHit(event)
             },
             onError = { err ->
                 showTransientError(err)
@@ -276,9 +333,9 @@ class JarvisController private constructor(context: Context) {
         )
     }
 
-    private fun handleWakeWordHit(wakePhrase: String, recentPcm16k: ByteArray) {
+    private fun handleWakeWordHit(event: WakeDetectionEvent) {
         micExecutor.execute {
-            // Strictly release Vosk AudioRecord & Recognizer before starting Gemini Live.
+            // Strictly release Vosk AudioRecord & Recognizer before starting Gemini Live or TTS.
             wakeWordEngine.stopSync()
 
             if (!hasMicPermission()) {
@@ -294,34 +351,57 @@ class JarvisController private constructor(context: Context) {
             }
             if (liveSession != null) return@execute
 
-            // Speaker verification gate when Voice Auth is enabled & enrolled
-            val enrolled = prefs.getVoiceprint()
-            if (prefs.isVoiceAuthEnabled() && enrolled != null) {
-                when (val result = SpeakerVerifier.verify(enrolled, recentPcm16k, prefs.hasFallbackPin())) {
-                    is VoiceMatchResult.Verified -> {
-                        // Authorized owner voice -> launch Gemini Live immediately.
+            val profile = prefs.getVoiceProfile()
+            val voiceAuthActive = prefs.isVoiceAuthEnabled() && profile != null
+
+            // Guard against videos/system sound played from the phone's own speaker
+            if (event.speakerPlaybackActiveRecently) {
+                if (!voiceAuthActive || event.phrase == "jarvis") {
+                    // Ignore device video/media playback silently without waking or roasting.
+                    if (serviceActive && prefs.isWakeWordEnabled()) {
+                        startWakeWordInternal()
                     }
-                    is VoiceMatchResult.NeedsPinFallback -> {
+                    return@execute
+                }
+                val deviceCheck = SpeakerVerifier.verify(
+                    profile = profile!!,
+                    candidatePcm16Le = event.recentPcm16k,
+                    hasFallbackPin = prefs.hasFallbackPin(),
+                    strictDeviceAudioMode = true
+                )
+                if (deviceCheck !is VoiceMatchResult.Verified) {
+                    if (serviceActive && prefs.isWakeWordEnabled()) {
+                        startWakeWordInternal()
+                    }
+                    return@execute
+                }
+            }
+
+            // Speaker authorization gate for live human callers
+            if (voiceAuthActive) {
+                when (val result = SpeakerVerifier.verify(
+                    profile = profile!!,
+                    candidatePcm16Le = event.recentPcm16k,
+                    hasFallbackPin = prefs.hasFallbackPin(),
+                    strictDeviceAudioMode = false
+                )) {
+                    is VoiceMatchResult.Verified -> {
+                        // Owner matched -> launch Gemini Live below.
+                    }
+                    is VoiceMatchResult.BorderlineNoisy -> {
                         val pm = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
-                        if (!pm.isInteractive && !result.noisyOrBorderline) {
-                            // Unattended mismatch with screen off -> stay locked silently.
-                            if (serviceActive && prefs.isWakeWordEnabled()) {
-                                startWakeWordInternal()
-                            }
+                        if (pm.isInteractive && prefs.hasFallbackPin()) {
+                            triggerPinChallenge(event.phrase, "noisy background — enter pin")
                             return@execute
                         }
-                        triggerPinChallenge(
-                            wakePhrase = wakePhrase,
-                            hint = if (result.noisyOrBorderline) {
-                                "noisy background — enter pin"
-                            } else {
-                                "voice unrecognized — enter pin"
-                            }
-                        )
+                        if (serviceActive && prefs.isWakeWordEnabled()) {
+                            startWakeWordInternal()
+                        }
                         return@execute
                     }
-                    is VoiceMatchResult.Rejected -> {
-                        showTransientError(result.reason)
+                    is VoiceMatchResult.StrangerRejected -> {
+                        showTransientError("not owner · access denied")
+                        sarcasticResponder.speakRejectionSync()
                         if (serviceActive && prefs.isWakeWordEnabled()) {
                             startWakeWordInternal()
                         }
@@ -330,7 +410,7 @@ class JarvisController private constructor(context: Context) {
                 }
             }
 
-            launchLiveSessionLocked(wakePhrase)
+            launchLiveSessionLocked(event.phrase)
         }
     }
 

@@ -436,8 +436,9 @@ fun VoiceAuthView(
     isRecordingSample: Boolean,
     enrollingLevel: Float,
     onToggleVoiceAuth: (Boolean) -> Unit,
-    onCaptureSample: (((FloatArray?) -> Unit) -> Unit),
-    onCompleteEnrollment: (List<FloatArray>, String?) -> Boolean,
+    onCaptureSample: (((com.jarvis.assistant.wake.ExtractedUtterance?) -> Unit) -> Unit),
+    onCompleteEnrollment: (List<com.jarvis.assistant.wake.ExtractedUtterance>, String?) -> Boolean,
+    onTestVoiceMatch: (((String) -> Unit) -> Unit),
     onClearVoiceAuth: () -> Unit,
     onBack: () -> Unit
 ) {
@@ -446,7 +447,7 @@ fun VoiceAuthView(
     val colors = JarvisTheme.colors
     val hairline = with(LocalDensity.current) { 1.toDp() }
 
-    var capturedSamples by remember { mutableStateOf<List<FloatArray>>(emptyList()) }
+    var capturedSamples by remember { mutableStateOf<List<com.jarvis.assistant.wake.ExtractedUtterance>>(emptyList()) }
     var pinInput by remember { mutableStateOf("") }
     var statusMessage by remember { mutableStateOf<String?>(null) }
 
@@ -492,6 +493,37 @@ fun VoiceAuthView(
                 )
             }
             HorizontalDivider(thickness = hairline, color = colors.divider)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .clickable(enabled = !isRecordingSample) {
+                        statusMessage = "speak now to test..."
+                        onTestVoiceMatch { verdict ->
+                            statusMessage = verdict
+                        }
+                    }
+                    .padding(vertical = 18.dp)
+                    .testTag("voice_auth_test"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "test voice match",
+                    style = TextStyle(
+                        fontFamily = FontFamily.SansSerif,
+                        fontWeight = FontWeight.Light,
+                        fontSize = 16.sp,
+                        color = colors.primary
+                    )
+                )
+                Text(
+                    text = if (isRecordingSample) "listening" else "test",
+                    style = StatusMonoStyle,
+                    color = colors.secondary
+                )
+            }
+            HorizontalDivider(thickness = hairline, color = colors.divider)
             Spacer(modifier = Modifier.height(24.dp))
         }
 
@@ -502,7 +534,7 @@ fun VoiceAuthView(
         )
         Spacer(modifier = Modifier.height(10.dp))
         Text(
-            text = "Tap record and say \"Hey Jarvis\" naturally each time. Only your enrolled voice wakes Jarvis; noisy rooms fall back to your 4-digit PIN.",
+            text = "Tap record and say \"Hey Jarvis\" naturally each time. Only your enrolled voice wakes Jarvis; strangers get a sarcastic reply and noisy rooms fall back to your 4-digit PIN.",
             style = TextStyle(
                 fontFamily = FontFamily.SansSerif,
                 fontWeight = FontWeight.Light,
@@ -567,15 +599,15 @@ fun VoiceAuthView(
                 .minimumInteractiveComponentSize()
                 .clickable(enabled = !isRecordingSample && capturedSamples.size < requiredCount) {
                     statusMessage = null
-                    onCaptureSample { embedding ->
-                        if (embedding == null) {
-                            statusMessage = "too quiet — speak 'hey jarvis' clearly"
+                    onCaptureSample { utterance ->
+                        if (utterance == null) {
+                            statusMessage = "didn't hear 'hey jarvis' clearly — try again"
                         } else {
-                            capturedSamples = capturedSamples + embedding
+                            capturedSamples = capturedSamples + utterance
                             statusMessage = if (capturedSamples.size >= requiredCount) {
                                 "samples ready — set pin and save"
                             } else {
-                                "sample ${capturedSamples.size} recorded"
+                                "sample ${capturedSamples.size} recorded (${utterance.medianPitchHz.toInt()} hz)"
                             }
                         }
                     }
@@ -727,6 +759,7 @@ fun FocusModeView(
     val hairline = with(LocalDensity.current) { 1.toDp() }
     val context = LocalContext.current
     var previewIndex by remember { mutableStateOf(0) }
+    val clipCount = com.jarvis.assistant.audio.FocusAudioPlayer.CLIP_COUNT
 
     Column(
         modifier = Modifier
@@ -827,7 +860,7 @@ fun FocusModeView(
                 .minimumInteractiveComponentSize()
                 .clickable {
                     com.jarvis.assistant.audio.FocusAudioPlayer.playPreviewClip(context, previewIndex)
-                    previewIndex = (previewIndex + 1) % 9
+                    previewIndex = (previewIndex + 1) % clipCount
                 }
                 .padding(vertical = 16.dp)
                 .testTag("focus_audio_preview"),
@@ -840,7 +873,7 @@ fun FocusModeView(
                 color = colors.primary
             )
             Text(
-                text = "play ${previewIndex + 1}/9",
+                text = "play ${previewIndex + 1}/$clipCount",
                 style = StatusMonoStyle,
                 color = colors.secondary
             )

@@ -25,8 +25,14 @@ object FocusAudioPlayer {
         R.raw.focus_clip_06,
         R.raw.focus_clip_07,
         R.raw.focus_clip_08,
-        R.raw.focus_clip_09
+        R.raw.focus_clip_09,
+        R.raw.focus_clip_10,
+        R.raw.focus_clip_11,
+        R.raw.focus_clip_12,
+        R.raw.focus_clip_13
     )
+
+    val CLIP_COUNT: Int get() = CLIPS.size
 
     private val lock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())

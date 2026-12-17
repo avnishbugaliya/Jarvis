@@ -5,6 +5,7 @@ import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.log10
 import kotlin.math.max
@@ -13,17 +14,34 @@ import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 
+data class EnrolledVoiceProfile(
+    val meanVec: FloatArray,
+    val stdVec: FloatArray,
+    val samples: List<FloatArray>,
+    val medianPitchHz: Float,
+    val pitchStdHz: Float
+)
+
+data class ExtractedUtterance(
+    val embedding: FloatArray,
+    val medianPitchHz: Float,
+    val snrApprox: Float,
+    val voicedFrameCount: Int
+)
+
 sealed class VoiceMatchResult {
-    data class Verified(val score: Float) : VoiceMatchResult()
-    data class NeedsPinFallback(val score: Float, val noisyOrBorderline: Boolean) : VoiceMatchResult()
-    data class Rejected(val score: Float, val reason: String) : VoiceMatchResult()
+    data class Verified(val confidence: Float) : VoiceMatchResult()
+    data class BorderlineNoisy(val confidence: Float) : VoiceMatchResult()
+    data class StrangerRejected(val confidence: Float, val reason: String) : VoiceMatchResult()
 }
 
 /**
- * Lightweight, 100% offline text-dependent speaker verifier over 16 kHz mono 16-bit PCM.
- * Extracts active speech frames and computes an L2-normalized 31-dim acoustic embedding
- * combining 13 MFCC means, 13 MFCC stddevs, log-pitch F0 statistics, voiced ratio,
- * spectral centroid, and zero-crossing rate.
+ * Offline text-dependent speaker verifier operating on 16 kHz mono 16-bit PCM.
+ *
+ * Uses DC-filtered speech burst isolation + 16 liftered MFCCs + 12 MFCC stddevs +
+ * 4 delta-MFCCs + fundamental pitch (F0) & spectral features, evaluated via
+ * nearest-neighbor + centroid cosine similarity, intra-speaker variance Z-distance,
+ * and musical semitone pitch consistency.
  */
 object SpeakerVerifier {
 
@@ -31,80 +49,92 @@ object SpeakerVerifier {
     private const val FRAME_LEN = 400 // 25 ms
     private const val HOP_LEN = 160   // 10 ms
     private const val FFT_SIZE = 512
-    private const val NUM_MEL_FILTERS = 24
-    private const val NUM_MFCC = 13
-    const val EMBEDDING_SIZE = 31
+    private const val NUM_MEL_FILTERS = 26
+    private const val NUM_MFCC = 16
+    private const val NUM_DELTA = 4
+    const val EMBEDDING_SIZE = 36 // 16 MFCC mean + 12 MFCC std + 4 delta mean + 4 pitch/spectral
 
-    // Balanced similarity threshold: strong protection against strangers while allowing
-    // slight mic distance / tone changes; borderline noisy hits route to 4-digit PIN fallback.
-    private const val VERIFY_ACCEPT_THRESHOLD = 0.84f
-    private const val NOISY_BORDERLINE_THRESHOLD = 0.72f
-    private const val MIN_ACTIVE_FRAMES = 10
+    private const val VERIFY_CONFIDENCE_THRESHOLD = 0.66f
+    private const val NOISY_BORDERLINE_THRESHOLD = 0.44f
+    private const val STRONG_DEVICE_MEDIA_CONFIDENCE = 0.80f
+    private const val MIN_ACTIVE_FRAMES = 14
 
     private val hammingWindow = FloatArray(FRAME_LEN) { n ->
         (0.54 - 0.46 * cos(2.0 * PI * n / (FRAME_LEN - 1))).toFloat()
     }
 
+    // Liftering boosts mid/higher cepstral coefficients (c5..c16) that capture
+    // unique speaker vocal-tract resonances rather than generic vowel shape.
+    private val lifterWeights = FloatArray(NUM_MFCC) { idx ->
+        val c = idx + 1
+        val lift = 1.0 + 9.0 * sin(PI * c / 18.0)
+        val c1Damping = if (c == 1) 0.45 else 1.0
+        (lift * c1Damping).toFloat()
+    }
+
     private val melBank: Array<FloatArray> by lazy { buildMelFilterbank() }
     private val dctMatrix: Array<FloatArray> by lazy { buildDctMatrix() }
 
-    fun extractEmbedding(pcm16Le: ByteArray): Pair<FloatArray, Float>? {
+    fun extractUtterance(pcm16Le: ByteArray): ExtractedUtterance? {
         val sampleCount = pcm16Le.size / 2
-        if (sampleCount < FRAME_LEN * 4) return null
+        if (sampleCount < FRAME_LEN * 8) return null
 
-        val samples = FloatArray(sampleCount)
+        val raw = FloatArray(sampleCount)
         val bb = ByteBuffer.wrap(pcm16Le).order(ByteOrder.LITTLE_ENDIAN)
-        var peakAbs = 0f
         for (i in 0 until sampleCount) {
-            val v = bb.short.toFloat() / 32768f
-            samples[i] = v
-            val a = abs(v)
-            if (a > peakAbs) peakAbs = a
+            raw[i] = bb.short.toFloat() / 32768f
         }
-        if (peakAbs < 0.012f) return null
 
-        // Pre-pass: compute RMS per frame for adaptive VAD
+        // DC removal / high-pass filter (~60 Hz cutoff) to eliminate rumble and DC offset
+        val clean = FloatArray(sampleCount)
+        var prevIn = 0f
+        var prevOut = 0f
+        for (i in 0 until sampleCount) {
+            val cur = raw[i]
+            val y = cur - prevIn + 0.985f * prevOut
+            clean[i] = y
+            prevIn = cur
+            prevOut = y
+        }
+
         val totalFrames = (sampleCount - FRAME_LEN) / HOP_LEN + 1
         if (totalFrames < MIN_ACTIVE_FRAMES) return null
 
         val frameRms = FloatArray(totalFrames)
         var maxRms = 0f
-        var sumLowRms = 0f
-        var lowCount = 0
         for (f in 0 until totalFrames) {
             val start = f * HOP_LEN
             var sumSq = 0.0
             for (i in 0 until FRAME_LEN) {
-                val s = samples[start + i]
+                val s = clean[start + i]
                 sumSq += s * s
             }
             val rms = sqrt(sumSq / FRAME_LEN).toFloat()
             frameRms[f] = rms
             if (rms > maxRms) maxRms = rms
         }
+        if (maxRms < 0.012f) return null
 
-        val vadThreshold = max(0.010f, maxRms * 0.16f)
-        for (f in 0 until totalFrames) {
-            if (frameRms[f] <= vadThreshold) {
-                sumLowRms += frameRms[f]
-                lowCount++
-            }
-        }
-        val noiseFloor = if (lowCount > 0) sumLowRms / lowCount else 0.004f
-        val snrApprox = maxRms / max(noiseFloor, 0.001f)
+        // Estimate noise floor from quietest 10% of frames (capped at 10 frames)
+        val sortedRms = frameRms.sortedArray()
+        val noiseSamples = min(10, max(1, (totalFrames * 0.10f).toInt()))
+        var noiseSum = 0.0
+        for (i in 0 until noiseSamples) noiseSum += sortedRms[i]
+        val noiseFloor = (noiseSum / noiseSamples).toFloat().coerceAtLeast(0.001f)
+        val continuousSpeech = sortedRms[0] > maxRms * 0.45f
+        val snrApprox = if (continuousSpeech) 10f else (maxRms / noiseFloor)
 
-        val activeIndices = ArrayList<Int>(totalFrames)
-        for (f in 0 until totalFrames) {
-            if (frameRms[f] >= vadThreshold) {
-                activeIndices.add(f)
-            }
-        }
-        if (activeIndices.size < MIN_ACTIVE_FRAMES) return null
+        val rawVad = maxOf(0.008f, noiseFloor * 1.8f, maxRms * 0.15f)
+        val vadThreshold = min(maxRms * 0.45f, rawVad)
 
-        val mfccSum = DoubleArray(NUM_MFCC)
-        val mfccSqSum = DoubleArray(NUM_MFCC)
-        val f0Values = ArrayList<Double>(activeIndices.size)
-        var voicedFrames = 0
+        // Isolate ONLY the final contiguous wake burst (bridging <=180ms inter-word gaps)
+        // so preceding chatter or long trailing silence doesn't pollute the voiceprint.
+        val activeFrames = isolateLatestWakeBurst(frameRms, vadThreshold)
+        if (activeFrames.size < MIN_ACTIVE_FRAMES) return null
+
+        val numActive = activeFrames.size
+        val frameMfccs = Array(numActive) { FloatArray(NUM_MFCC) }
+        val f0Values = ArrayList<Double>(numActive)
         var centroidSum = 0.0
         var zcrSum = 0.0
 
@@ -114,18 +144,17 @@ object SpeakerVerifier {
         val melEnergies = FloatArray(NUM_MEL_FILTERS)
         val rawFrame = FloatArray(FRAME_LEN)
 
-        for (frameIdx in activeIndices) {
+        for ((idx, frameIdx) in activeFrames.withIndex()) {
             val start = frameIdx * HOP_LEN
             real.fill(0f)
             imag.fill(0f)
 
             var zeroCrossings = 0
             for (i in 0 until FRAME_LEN) {
-                val cur = samples[start + i]
+                val cur = clean[start + i]
                 rawFrame[i] = cur
-                val prev = if (start + i > 0) samples[start + i - 1] else cur
-                val preEmph = cur - 0.97f * prev
-                real[i] = preEmph * hammingWindow[i]
+                val prev = if (start + i > 0) clean[start + i - 1] else cur
+                real[i] = (cur - 0.97f * prev) * hammingWindow[i]
                 if (i > 0 && ((cur >= 0f && rawFrame[i - 1] < 0f) || (cur < 0f && rawFrame[i - 1] >= 0f))) {
                     zeroCrossings++
                 }
@@ -153,116 +182,225 @@ object SpeakerVerifier {
                 melEnergies[m] = ln(e).toFloat()
             }
 
-            // Extract c1..c13 (skipping c0 loudness)
+            val mfcc = frameMfccs[idx]
             for (c in 1..NUM_MFCC) {
                 var coeff = 0.0
                 val row = dctMatrix[c]
                 for (m in 0 until NUM_MEL_FILTERS) {
                     coeff += melEnergies[m] * row[m]
                 }
-                val idx = c - 1
-                mfccSum[idx] += coeff
-                mfccSqSum[idx] += coeff * coeff
+                mfcc[c - 1] = (coeff * lifterWeights[c - 1]).toFloat()
             }
 
-            val pitchHz = estimatePitchHz(rawFrame)
-            if (pitchHz != null) {
-                voicedFrames++
-                f0Values.add(ln(pitchHz / 120.0)) // normalized around 120 Hz center
-            }
+            estimatePitchHz(rawFrame)?.let { f0 -> f0Values.add(f0) }
         }
 
-        val count = activeIndices.size.toDouble()
+        // Require genuinely voiced frames so percussive/click noise can't enroll or pass
+        if (f0Values.size < 4) return null
+
         val vec = FloatArray(EMBEDDING_SIZE)
+        val mfccMean = DoubleArray(NUM_MFCC)
+        val mfccSq = DoubleArray(NUM_MFCC)
 
-        // 0..12: MFCC means
-        for (i in 0 until NUM_MFCC) {
-            val mean = mfccSum[i] / count
-            vec[i] = (mean * 0.22).toFloat()
-        }
-        // 13..25: MFCC stddevs
-        for (i in 0 until NUM_MFCC) {
-            val mean = mfccSum[i] / count
-            val variance = max(0.0, (mfccSqSum[i] / count) - mean * mean)
-            vec[NUM_MFCC + i] = (sqrt(variance) * 0.12).toFloat()
+        for (t in 0 until numActive) {
+            val mfcc = frameMfccs[t]
+            for (c in 0 until NUM_MFCC) {
+                val v = mfcc[c].toDouble()
+                mfccMean[c] += v
+                mfccSq[c] += v * v
+            }
         }
 
-        // 26..28: Pitch stats (mean log-F0, std log-F0, voiced ratio)
-        val f0Mean = if (f0Values.isNotEmpty()) f0Values.average() else 0.0
-        val f0Std = if (f0Values.size > 1) {
-            sqrt(f0Values.sumOf { (it - f0Mean) * (it - f0Mean) } / f0Values.size)
+        // 0..15: Liftered MFCC means
+        for (c in 0 until NUM_MFCC) {
+            vec[c] = ((mfccMean[c] / numActive) * 0.045).toFloat()
+        }
+
+        // 16..27: First 12 MFCC stddevs
+        for (c in 0 until 12) {
+            val mean = mfccMean[c] / numActive
+            val varVal = max(0.0, (mfccSq[c] / numActive) - mean * mean)
+            vec[16 + c] = (sqrt(varVal) * 0.032).toFloat()
+        }
+
+        // 28..31: Delta-MFCC means (c1..c4 speech transition dynamics)
+        val deltaSteps = max(1, numActive - 2)
+        for (c in 0 until NUM_DELTA) {
+            var dSum = 0.0
+            for (t in 1 until numActive - 1) {
+                dSum += abs(frameMfccs[t + 1][c] - frameMfccs[t - 1][c]) * 0.5
+            }
+            vec[28 + c] = ((dSum / deltaSteps) * 0.06).toFloat()
+        }
+
+        // 32..35: Pitch F0, Pitch spread, voiced ratio, spectral centroid
+        val sortedF0 = f0Values.sorted()
+        val medianPitch = sortedF0[sortedF0.size / 2].toFloat()
+        val logPitches = f0Values.map { ln(it / 120.0) }
+        val logPitchMean = logPitches.average()
+        val logPitchStd = if (logPitches.size > 1) {
+            sqrt(logPitches.sumOf { (it - logPitchMean) * (it - logPitchMean) } / logPitches.size)
         } else {
             0.0
         }
-        vec[26] = (f0Mean * 1.15).toFloat()
-        vec[27] = (f0Std * 0.75).toFloat()
-        vec[28] = ((voicedFrames.toDouble() / count) * 0.85).toFloat()
 
-        // 29..30: Spectral centroid & ZCR
-        vec[29] = ((centroidSum / count) * 1.4).toFloat()
-        vec[30] = ((zcrSum / count) * 1.4).toFloat()
+        vec[32] = (logPitchMean * 1.45).toFloat()
+        vec[33] = (logPitchStd * 0.80).toFloat()
+        vec[34] = ((f0Values.size.toDouble() / numActive) * 0.75).toFloat()
+        vec[35] = ((centroidSum / numActive) * 1.25).toFloat()
 
         normalizeL2(vec)
-        return vec to snrApprox
+        return ExtractedUtterance(
+            embedding = vec,
+            medianPitchHz = medianPitch,
+            snrApprox = snrApprox,
+            voicedFrameCount = f0Values.size
+        )
     }
 
-    fun buildCentroid(embeddings: List<FloatArray>): FloatArray? {
-        if (embeddings.isEmpty()) return null
-        val dim = embeddings.first().size
-        val sum = FloatArray(dim)
-        for (emb in embeddings) {
-            if (emb.size != dim) continue
+    fun buildProfile(utterances: List<ExtractedUtterance>): EnrolledVoiceProfile? {
+        if (utterances.isEmpty()) return null
+        val dim = utterances.first().embedding.size
+        val mean = FloatArray(dim)
+        val std = FloatArray(dim)
+
+        for (u in utterances) {
             for (i in 0 until dim) {
-                sum[i] += emb[i]
+                mean[i] += u.embedding[i]
             }
         }
-        normalizeL2(sum)
-        return sum
-    }
+        val n = utterances.size.toFloat()
+        for (i in 0 until dim) mean[i] /= n
 
-    fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
-        if (a.size != b.size || a.isEmpty()) return 0f
-        var dot = 0.0
-        var normA = 0.0
-        var normB = 0.0
-        for (i in a.indices) {
-            dot += a[i] * b[i]
-            normA += a[i] * a[i]
-            normB += b[i] * b[i]
+        for (u in utterances) {
+            for (i in 0 until dim) {
+                val d = u.embedding[i] - mean[i]
+                std[i] += d * d
+            }
         }
-        val denom = sqrt(normA) * sqrt(normB)
-        return if (denom > 1e-9) (dot / denom).toFloat() else 0f
+        for (i in 0 until dim) {
+            std[i] = sqrt(std[i] / max(1f, n)).coerceAtLeast(0.032f)
+        }
+        normalizeL2(mean)
+
+        val pitches = utterances.map { it.medianPitchHz }.filter { it > 0f }.sorted()
+        val medPitch = if (pitches.isNotEmpty()) pitches[pitches.size / 2] else 0f
+        val pitchMean = if (pitches.isNotEmpty()) pitches.average().toFloat() else 0f
+        val pitchStd = if (pitches.size > 1) {
+            sqrt(pitches.sumOf { ((it - pitchMean) * (it - pitchMean)).toDouble() } / pitches.size).toFloat()
+        } else {
+            18f
+        }
+
+        return EnrolledVoiceProfile(
+            meanVec = mean,
+            stdVec = std,
+            samples = utterances.map { it.embedding },
+            medianPitchHz = medPitch,
+            pitchStdHz = pitchStd.coerceIn(10f, 35f)
+        )
     }
 
     fun verify(
-        enrolledCentroid: FloatArray,
+        profile: EnrolledVoiceProfile,
         candidatePcm16Le: ByteArray,
-        hasFallbackPin: Boolean
+        hasFallbackPin: Boolean,
+        strictDeviceAudioMode: Boolean = false
     ): VoiceMatchResult {
-        val extracted = extractEmbedding(candidatePcm16Le)
-            ?: return if (hasFallbackPin) {
-                VoiceMatchResult.NeedsPinFallback(0f, noisyOrBorderline = true)
+        val utt = extractUtterance(candidatePcm16Le)
+            ?: return if (strictDeviceAudioMode) {
+                VoiceMatchResult.StrangerRejected(0f, "unclear audio")
+            } else if (hasFallbackPin) {
+                VoiceMatchResult.BorderlineNoisy(0f)
             } else {
-                VoiceMatchResult.Rejected(0f, "voice unclear")
+                VoiceMatchResult.StrangerRejected(0f, "voice unclear")
             }
 
-        val (embedding, snrApprox) = extracted
-        val score = cosineSimilarity(enrolledCentroid, embedding)
-        val isNoisy = snrApprox < 4.5f
+        val confidence = scoreCandidate(profile, utt)
+        val isNoisy = utt.snrApprox < 3.6f
+
+        if (strictDeviceAudioMode) {
+            return if (confidence >= STRONG_DEVICE_MEDIA_CONFIDENCE) {
+                VoiceMatchResult.Verified(confidence)
+            } else {
+                VoiceMatchResult.StrangerRejected(confidence, "device audio mismatch")
+            }
+        }
 
         return when {
-            score >= VERIFY_ACCEPT_THRESHOLD -> VoiceMatchResult.Verified(score)
-            hasFallbackPin && (isNoisy || score >= NOISY_BORDERLINE_THRESHOLD) ->
-                VoiceMatchResult.NeedsPinFallback(score, noisyOrBorderline = isNoisy)
-            hasFallbackPin ->
-                VoiceMatchResult.NeedsPinFallback(score, noisyOrBorderline = false)
+            confidence >= VERIFY_CONFIDENCE_THRESHOLD -> VoiceMatchResult.Verified(confidence)
+            hasFallbackPin && isNoisy && confidence >= NOISY_BORDERLINE_THRESHOLD ->
+                VoiceMatchResult.BorderlineNoisy(confidence)
             else ->
-                VoiceMatchResult.Rejected(score, "voice not recognized")
+                VoiceMatchResult.StrangerRejected(confidence, "access denied")
         }
     }
 
+    fun scoreCandidate(profile: EnrolledVoiceProfile, utt: ExtractedUtterance): Float {
+        val cand = utt.embedding
+        val meanCos = cosineSimilarity(profile.meanVec, cand)
+        val maxSampleCos = profile.samples.maxOfOrNull { cosineSimilarity(it, cand) } ?: meanCos
+        val cosScore = (0.45f * meanCos + 0.55f * maxSampleCos).coerceIn(-1f, 1f)
+
+        // Diagonal Mahalanobis / Z-score distance across enrollment variance
+        var zSqSum = 0.0
+        for (i in cand.indices) {
+            val sigma = max(profile.stdVec.getOrElse(i) { 0.04f }, 0.032f)
+            val z = (cand[i] - profile.meanVec[i]) / sigma
+            zSqSum += min(z * z.toDouble(), 25.0)
+        }
+        val rmsZ = sqrt(zSqSum / cand.size).toFloat()
+
+        // Semitone pitch delta check
+        val semitoneDiff = if (profile.medianPitchHz > 0f && utt.medianPitchHz > 0f) {
+            abs(12.0 * ln((utt.medianPitchHz / profile.medianPitchHz).toDouble()) / ln(2.0)).toFloat()
+        } else {
+            0f
+        }
+
+        // Convert metrics into a smooth calibrated confidence in [0f, 1f]:
+        // Owner typically: cosScore ~ 0.91-0.98, rmsZ ~ 0.8-1.6, semitoneDiff <= 3.0
+        // Stranger typically: cosScore ~ 0.72-0.89, rmsZ ~ 2.1-4.5, semitoneDiff >= 3.5
+        val cosComponent = ((cosScore - 0.78f) / (0.96f - 0.78f)).coerceIn(0f, 1f)
+        val zComponent = exp(-0.42 * max(0.0, rmsZ - 0.95)).toFloat().coerceIn(0f, 1f)
+        val pitchComponent = exp(-0.22 * max(0.0, semitoneDiff - 2.2)).toFloat().coerceIn(0f, 1f)
+
+        return (0.35f * cosComponent + 0.40f * zComponent + 0.25f * pitchComponent).coerceIn(0f, 1f)
+    }
+
+    private fun isolateLatestWakeBurst(frameRms: FloatArray, threshold: Float): List<Int> {
+        var lastActive = frameRms.lastIndex
+        while (lastActive >= 0 && frameRms[lastActive] < threshold) {
+            lastActive--
+        }
+        if (lastActive < 0) return emptyList()
+
+        // Walk backward from lastActive allowing small gaps <= 18 frames (180 ms) between "hey" & "jarvis"
+        // and capping burst window at ~150 frames (1.5 seconds).
+        val minStart = max(0, lastActive - 150)
+        var start = lastActive
+        var gap = 0
+        for (i in lastActive downTo minStart) {
+            if (frameRms[i] >= threshold) {
+                start = i
+                gap = 0
+            } else {
+                gap++
+                if (gap > 18) break
+            }
+        }
+
+        val active = ArrayList<Int>(lastActive - start + 1)
+        for (i in start..lastActive) {
+            if (frameRms[i] >= threshold) {
+                active.add(i)
+            }
+        }
+        return active
+    }
+
     private fun estimatePitchHz(frame: FloatArray): Double? {
-        val minLag = SAMPLE_RATE / 450 // ~35 samples (450 Hz max)
+        val minLag = SAMPLE_RATE / 420 // ~38 samples (420 Hz max)
         val maxLag = SAMPLE_RATE / 65  // ~246 samples (65 Hz min)
         if (maxLag >= frame.size) return null
 
@@ -294,11 +432,25 @@ object SpeakerVerifier {
             }
         }
 
-        return if (bestLag > 0 && bestCorr >= 0.42) {
+        return if (bestLag > 0 && bestCorr >= 0.48) {
             SAMPLE_RATE.toDouble() / bestLag
         } else {
             null
         }
+    }
+
+    private fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
+        if (a.size != b.size || a.isEmpty()) return 0f
+        var dot = 0.0
+        var normA = 0.0
+        var normB = 0.0
+        for (i in a.indices) {
+            dot += a[i] * b[i]
+            normA += a[i] * a[i]
+            normB += b[i] * b[i]
+        }
+        val denom = sqrt(normA) * sqrt(normB)
+        return if (denom > 1e-9) (dot / denom).toFloat() else 0f
     }
 
     private fun normalizeL2(vec: FloatArray) {

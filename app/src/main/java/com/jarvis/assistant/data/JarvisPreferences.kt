@@ -121,26 +121,48 @@ class JarvisPreferences(context: Context) {
         refresh()
     }
 
-    fun saveVoiceprint(centroid: FloatArray, sampleCount: Int) {
-        val encoded = centroid.joinToString(",") { it.toString() }
+    fun saveVoiceProfile(profile: com.jarvis.assistant.wake.EnrolledVoiceProfile) {
+        val obj = JsonObject().apply {
+            add("mean", com.google.gson.JsonArray().apply { profile.meanVec.forEach { add(it) } })
+            add("std", com.google.gson.JsonArray().apply { profile.stdVec.forEach { add(it) } })
+            add("samples", com.google.gson.JsonArray().apply {
+                profile.samples.forEach { sample ->
+                    add(com.google.gson.JsonArray().apply { sample.forEach { add(it) } })
+                }
+            })
+            addProperty("medianPitchHz", profile.medianPitchHz)
+            addProperty("pitchStdHz", profile.pitchStdHz)
+        }
         securePrefs.edit()
-            .putString(KEY_VOICEPRINT_VECTOR, encoded)
-            .putInt(KEY_VOICE_SAMPLE_COUNT, sampleCount)
+            .putString(KEY_VOICEPRINT_PROFILE, obj.toString())
+            .putInt(KEY_VOICE_SAMPLE_COUNT, profile.samples.size)
             .apply()
         refresh()
     }
 
-    fun getVoiceprint(): FloatArray? {
-        val raw = securePrefs.getString(KEY_VOICEPRINT_VECTOR, null) ?: return null
-        val parts = raw.split(',').mapNotNull { it.toFloatOrNull() }
-        return if (parts.isNotEmpty()) parts.toFloatArray() else null
+    fun getVoiceProfile(): com.jarvis.assistant.wake.EnrolledVoiceProfile? {
+        val raw = securePrefs.getString(KEY_VOICEPRINT_PROFILE, null) ?: return null
+        return runCatching {
+            val obj = JsonParser.parseString(raw).asJsonObject
+            val mean = obj.getAsJsonArray("mean").map { it.asFloat }.toFloatArray()
+            val std = obj.getAsJsonArray("std").map { it.asFloat }.toFloatArray()
+            val samples = obj.getAsJsonArray("samples").map { arr ->
+                arr.asJsonArray.map { it.asFloat }.toFloatArray()
+            }
+            val medPitch = obj.get("medianPitchHz")?.asFloat ?: 0f
+            val pitchStd = obj.get("pitchStdHz")?.asFloat ?: 18f
+            if (mean.isEmpty() || std.size != mean.size || samples.isEmpty()) null
+            else com.jarvis.assistant.wake.EnrolledVoiceProfile(mean, std, samples, medPitch, pitchStd)
+        }.getOrNull()
     }
 
-    fun getVoiceSampleCount(): Int = securePrefs.getInt(KEY_VOICE_SAMPLE_COUNT, 0)
+    fun getVoiceSampleCount(): Int =
+        if (getVoiceProfile() != null) securePrefs.getInt(KEY_VOICE_SAMPLE_COUNT, 0) else 0
 
     fun clearVoiceprint() {
         securePrefs.edit()
-            .remove(KEY_VOICEPRINT_VECTOR)
+            .remove(KEY_VOICEPRINT_PROFILE)
+            .remove(KEY_VOICEPRINT_VECTOR_LEGACY)
             .remove(KEY_VOICE_SAMPLE_COUNT)
             .apply()
         uiPrefs.edit().putBoolean(KEY_VOICE_AUTH_ENABLED, false).apply()
@@ -271,7 +293,8 @@ class JarvisPreferences(context: Context) {
         private const val KEY_BATTERY_PROMPT_SHOWN = "battery_prompt_shown"
         private const val KEY_APP_ALIASES = "custom_app_aliases"
         private const val KEY_VOICE_AUTH_ENABLED = "voice_auth_enabled"
-        private const val KEY_VOICEPRINT_VECTOR = "voiceprint_vector"
+        private const val KEY_VOICEPRINT_VECTOR_LEGACY = "voiceprint_vector"
+        private const val KEY_VOICEPRINT_PROFILE = "voiceprint_profile_v2"
         private const val KEY_VOICE_SAMPLE_COUNT = "voice_sample_count"
         private const val KEY_FALLBACK_PIN_SALT = "fallback_pin_salt"
         private const val KEY_FALLBACK_PIN_HASH = "fallback_pin_hash"

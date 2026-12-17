@@ -124,6 +124,7 @@ class MainActivity : ComponentActivity() {
                                     onCompleteVoiceEnrollment = { samples, pin ->
                                         controller.completeVoiceEnrollment(samples, pin)
                                     },
+                                    onTestVoiceMatch = { callback -> controller.testVoiceMatch(callback) },
                                     onClearVoiceAuth = { controller.clearVoiceAuth() },
                                     onToggleFocusMode = { enabled -> controller.setFocusModeEnabled(enabled) },
                                     onBack = { currentPage = AppPage.HOME }
