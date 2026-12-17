@@ -1,0 +1,62 @@
+name: Build JARVIS APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jarvis-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android SDK
+        run: |
+          sdkmanager --install "platforms;android-36.1" "build-tools;36.0.0"
+
+      - name: Create temporary debug signing key
+        run: |
+          keytool -genkeypair -storetype JKS -keystore debug.keystore \
+            -storepass android -alias androiddebugkey -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US" -noprompt
+
+      - name: Compile native Android APK
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon :app:assembleDebug
+
+      - name: Verify and prepare APK
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/debug/app-debug.apk out/Jarvis-debug.apk
+          unzip -tq out/Jarvis-debug.apk
+          unzip -p out/Jarvis-debug.apk assets/model-en-us/am/final.mdl >/dev/null
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose out/Jarvis-debug.apk
+          sha256sum out/Jarvis-debug.apk
+
+      - name: Upload installable APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: Jarvis-debug
+          path: out/Jarvis-debug.apk
+          archive: false
+          retention-days: 14
+          if-no-files-found: error
+          
