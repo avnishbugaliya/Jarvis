@@ -172,6 +172,15 @@ class JarvisController private constructor(context: Context) {
         }
     }
 
+    fun setUserProfile(name: String, seriousTitle: String) {
+        prefs.setUserName(name)
+        prefs.setSeriousTitle(seriousTitle)
+    }
+
+    fun markNamePromptShown() {
+        prefs.markNamePromptShown()
+    }
+
     fun setVoiceAuthEnabled(enabled: Boolean) {
         if (enabled && prefs.getVoiceProfile() == null) {
             showTransientError("enroll voice first")
@@ -247,8 +256,9 @@ class JarvisController private constructor(context: Context) {
                 val conf = SpeakerVerifier.scoreCandidate(profile, utt)
                 val pct = (conf * 100f).roundToInt().coerceIn(0, 100)
                 val needPct = (verifyThresh * 100f).roundToInt().coerceIn(0, 100)
+                val ownerLabel = prefs.getUserName().ifBlank { "owner" }.lowercase()
                 if (conf >= verifyThresh) {
-                    "matched gaurav ($pct% · need $needPct%)"
+                    "matched $ownerLabel ($pct% · need $needPct%)"
                 } else {
                     "not matched ($pct% · need $needPct%)"
                 }
@@ -485,7 +495,10 @@ class JarvisController private constructor(context: Context) {
                     }
                     is VoiceMatchResult.StrangerRejected -> {
                         showTransientError("not boss · access denied")
-                        sarcasticResponder.speakRejectionSync()
+                        sarcasticResponder.speakRejectionSync(
+                            ownerName = prefs.getUserName(),
+                            seriousTitle = prefs.getSeriousTitle()
+                        )
                         if (serviceActive && prefs.isWakeWordEnabled()) {
                             startWakeWordInternal()
                         }

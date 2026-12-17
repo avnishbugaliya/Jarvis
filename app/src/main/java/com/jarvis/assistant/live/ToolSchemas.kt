@@ -174,6 +174,17 @@ object ToolSchemas {
         )
         add(
             fn(
+                "set_user_name",
+                "Save the user's preferred name and optional serious/focus title when they tell you what to call them.",
+                props = obj(
+                    "name" to prop("string", "User's preferred name"),
+                    "serious_title" to prop("string", "Optional title for serious or focus tasks")
+                ),
+                required = listOf("name")
+            )
+        )
+        add(
+            fn(
                 "run_termux_command",
                 "Execute a validated Linux binary with structured arguments directly inside Termux (auto-chooses background output capture or foreground terminal).",
                 props = obj(

@@ -18,6 +18,9 @@ data class VoiceOption(
 data class JarvisSettingsState(
     val hasApiKey: Boolean = false,
     val maskedApiKey: String = "not set",
+    val userName: String = "",
+    val seriousTitle: String = "",
+    val namePromptShown: Boolean = false,
     val voiceName: String = JarvisConstants.DEFAULT_VOICE,
     val wakeWordEnabled: Boolean = true,
     val isDarkTheme: Boolean = true,
@@ -112,6 +115,31 @@ class JarvisPreferences(context: Context) {
 
     fun markBatteryPromptShown() {
         uiPrefs.edit().putBoolean(KEY_BATTERY_PROMPT_SHOWN, true).apply()
+        refresh()
+    }
+
+    fun getUserName(): String = uiPrefs.getString(KEY_USER_NAME, "")?.trim().orEmpty()
+
+    fun setUserName(name: String) {
+        val clean = name.trim()
+        uiPrefs.edit()
+            .putString(KEY_USER_NAME, clean)
+            .putBoolean(KEY_NAME_PROMPT_SHOWN, true)
+            .apply()
+        refresh()
+    }
+
+    fun getSeriousTitle(): String = uiPrefs.getString(KEY_SERIOUS_TITLE, "")?.trim().orEmpty()
+
+    fun setSeriousTitle(title: String) {
+        uiPrefs.edit().putString(KEY_SERIOUS_TITLE, title.trim()).apply()
+        refresh()
+    }
+
+    fun hasShownNamePrompt(): Boolean = uiPrefs.getBoolean(KEY_NAME_PROMPT_SHOWN, false)
+
+    fun markNamePromptShown() {
+        uiPrefs.edit().putBoolean(KEY_NAME_PROMPT_SHOWN, true).apply()
         refresh()
     }
 
@@ -292,6 +320,9 @@ class JarvisPreferences(context: Context) {
         return JarvisSettingsState(
             hasApiKey = key.isNotEmpty(),
             maskedApiKey = masked,
+            userName = getUserName(),
+            seriousTitle = getSeriousTitle(),
+            namePromptShown = hasShownNamePrompt(),
             voiceName = getVoiceName(),
             wakeWordEnabled = isWakeWordEnabled(),
             isDarkTheme = isDarkTheme(),
@@ -308,6 +339,9 @@ class JarvisPreferences(context: Context) {
         private const val SECURE_PREFS_NAME = "jarvis_secure_prefs"
         private const val UI_PREFS_NAME = "jarvis_ui_prefs"
         private const val KEY_API_KEY = "gemini_api_key"
+        private const val KEY_USER_NAME = "user_name"
+        private const val KEY_SERIOUS_TITLE = "user_serious_title"
+        private const val KEY_NAME_PROMPT_SHOWN = "name_prompt_shown"
         private const val KEY_VOICE = "selected_voice"
         private const val KEY_WAKE_WORD = "wake_word_enabled"
         private const val KEY_DARK_THEME = "dark_theme_enabled"

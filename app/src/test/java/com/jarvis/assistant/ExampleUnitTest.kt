@@ -46,11 +46,20 @@ class ExampleUnitTest {
 
     @Test
     fun promptBuilder_usesIstAndBossPersona() {
-        val prompt = PromptBuilder.build(focusModeEnabled = true)
-        assertTrue("Prompt should include IST", prompt.contains("IST"))
-        assertTrue("Prompt should include Gaurav", prompt.contains("Gaurav"))
-        assertTrue("Prompt should include Sir Xtray", prompt.contains("Sir Xtray"))
-        assertTrue("Prompt should include Boss", prompt.contains("Boss"))
+        val customPrompt = PromptBuilder.build(
+            userName = "Gaurav",
+            seriousTitle = "Sir Xtray",
+            focusModeEnabled = true
+        )
+        assertTrue("Prompt should include IST", customPrompt.contains("IST"))
+        assertTrue("Prompt should include Gaurav", customPrompt.contains("Gaurav"))
+        assertTrue("Prompt should include Sir Xtray", customPrompt.contains("Sir Xtray"))
+        assertTrue("Prompt should include Boss", customPrompt.contains("Boss"))
+
+        val unsetPrompt = PromptBuilder.build(focusModeEnabled = true)
+        assertTrue("Unset prompt should include IST", unsetPrompt.contains("IST"))
+        assertTrue("Unset prompt should include Boss", unsetPrompt.contains("Boss"))
+        assertTrue("Unset prompt should guide voice name saving", unsetPrompt.contains("set_user_name"))
     }
 
     @Test

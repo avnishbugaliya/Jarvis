@@ -51,6 +51,7 @@ import com.jarvis.assistant.ui.theme.StatusMonoStyle
 
 private enum class SettingsSubPage {
     MAIN,
+    USER_NAME,
     API_KEY,
     VOICE_PICKER,
     VOICE_AUTH,
@@ -64,6 +65,7 @@ fun SettingsScreen(
     uiState: JarvisUiState,
     currentApiKey: String,
     previewPlayer: VoicePreviewPlayer,
+    onSaveUserProfile: (String, String) -> Unit,
     onSaveApiKey: (String) -> Unit,
     onSelectVoice: (String) -> Unit,
     onToggleWakeWord: (Boolean) -> Unit,
@@ -101,6 +103,7 @@ fun SettingsScreen(
                 SettingsMainRows(
                     uiState = uiState,
                     onBack = onBack,
+                    onClickUserName = { subPage = SettingsSubPage.USER_NAME },
                     onClickApiKey = { subPage = SettingsSubPage.API_KEY },
                     onClickVoice = { subPage = SettingsSubPage.VOICE_PICKER },
                     onToggleWakeWord = onToggleWakeWord,
@@ -115,6 +118,17 @@ fun SettingsScreen(
                             subPage = SettingsSubPage.ACCESSIBILITY_EXPLAINER
                         }
                     }
+                )
+            }
+            SettingsSubPage.USER_NAME -> {
+                UserNameEntryView(
+                    initialName = uiState.settings.userName,
+                    initialTitle = uiState.settings.seriousTitle,
+                    onSave = { name, title ->
+                        onSaveUserProfile(name, title)
+                        subPage = SettingsSubPage.MAIN
+                    },
+                    onCancel = { subPage = SettingsSubPage.MAIN }
                 )
             }
             SettingsSubPage.API_KEY -> {
@@ -186,6 +200,7 @@ fun SettingsScreen(
 private fun SettingsMainRows(
     uiState: JarvisUiState,
     onBack: () -> Unit,
+    onClickUserName: () -> Unit,
     onClickApiKey: () -> Unit,
     onClickVoice: () -> Unit,
     onToggleWakeWord: (Boolean) -> Unit,
@@ -246,6 +261,14 @@ private fun SettingsMainRows(
             }
 
             Spacer(modifier = Modifier.height(24.dp))
+
+            SettingsRow(
+                label = "your name",
+                value = settings.userName.ifBlank { "not set" }.lowercase(),
+                tag = "settings_row_user_name",
+                onClick = onClickUserName
+            )
+            HorizontalDivider(thickness = hairline, color = colors.divider)
 
             SettingsRow(
                 label = "api key",

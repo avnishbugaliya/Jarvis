@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -24,11 +25,15 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -39,6 +44,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
@@ -85,6 +91,8 @@ class MainActivity : ComponentActivity() {
                 )
             }
 
+            val showNamePrompt = !uiState.settings.namePromptShown && uiState.settings.userName.isBlank()
+
             JarvisTheme(isDark = uiState.settings.isDarkTheme) {
                 Box(modifier = Modifier.fillMaxSize()) {
                     AnimatedContent(
@@ -112,6 +120,7 @@ class MainActivity : ComponentActivity() {
                                     uiState = uiState,
                                     currentApiKey = controller.prefs.getApiKey(),
                                     previewPlayer = controller.voicePreviewPlayer,
+                                    onSaveUserProfile = { name, title -> controller.setUserProfile(name, title) },
                                     onSaveApiKey = { key -> controller.prefs.setApiKey(key) },
                                     onSelectVoice = { voice -> controller.prefs.setVoiceName(voice) },
                                     onToggleWakeWord = { enabled ->
@@ -142,7 +151,16 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    if (showBatteryPrompt) {
+                    if (showNamePrompt) {
+                        NamePromptOverlay(
+                            onSave = { name, title ->
+                                controller.setUserProfile(name, title)
+                            },
+                            onDismiss = {
+                                controller.markNamePromptShown()
+                            }
+                        )
+                    } else if (showBatteryPrompt) {
                         BatteryExemptionOverlay(
                             onOpenBatterySettings = {
                                 controller.prefs.markBatteryPromptShown()
@@ -205,6 +223,177 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
+private fun NamePromptOverlay(
+    onSave: (String, String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    BackHandler(onBack = onDismiss)
+
+    val colors = JarvisTheme.colors
+    val hairline = with(LocalDensity.current) { 1.toDp() }
+    var nameInput by remember { mutableStateOf("") }
+    var titleInput by remember { mutableStateOf("") }
+    var errorHint by remember { mutableStateOf<String?>(null) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.background.copy(alpha = 0.96f))
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .padding(24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(max = 420.dp)
+                .fillMaxWidth()
+        ) {
+            HorizontalDivider(thickness = hairline, color = colors.divider)
+            Spacer(modifier = Modifier.height(20.dp))
+            Text(
+                text = "welcome · jarvis",
+                style = StatusMonoStyle,
+                color = colors.secondary
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = "What should Jarvis call you?",
+                style = TextStyle(
+                    fontFamily = FontFamily.SansSerif,
+                    fontWeight = FontWeight.Light,
+                    fontSize = 18.sp,
+                    color = colors.primary
+                )
+            )
+            Spacer(modifier = Modifier.height(20.dp))
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 10.dp)
+            ) {
+                if (nameInput.isEmpty()) {
+                    Text(
+                        text = "enter your name",
+                        style = TextStyle(
+                            fontFamily = FontFamily.SansSerif,
+                            fontWeight = FontWeight.Light,
+                            fontSize = 15.sp,
+                            color = colors.secondary
+                        )
+                    )
+                }
+                BasicTextField(
+                    value = nameInput,
+                    onValueChange = {
+                        nameInput = it.take(40)
+                        errorHint = null
+                    },
+                    singleLine = true,
+                    cursorBrush = SolidColor(colors.primary),
+                    textStyle = TextStyle(
+                        fontFamily = FontFamily.SansSerif,
+                        fontWeight = FontWeight.Light,
+                        fontSize = 17.sp,
+                        color = colors.primary
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("startup_name_input")
+                )
+            }
+            HorizontalDivider(thickness = hairline, color = colors.divider)
+
+            Spacer(modifier = Modifier.height(16.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 10.dp)
+            ) {
+                if (titleInput.isEmpty()) {
+                    Text(
+                        text = "serious / focus title (optional)",
+                        style = TextStyle(
+                            fontFamily = FontFamily.SansSerif,
+                            fontWeight = FontWeight.Light,
+                            fontSize = 14.sp,
+                            color = colors.secondary
+                        )
+                    )
+                }
+                BasicTextField(
+                    value = titleInput,
+                    onValueChange = { titleInput = it.take(40) },
+                    singleLine = true,
+                    cursorBrush = SolidColor(colors.primary),
+                    textStyle = TextStyle(
+                        fontFamily = FontFamily.SansSerif,
+                        fontWeight = FontWeight.Light,
+                        fontSize = 16.sp,
+                        color = colors.primary
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("startup_title_input")
+                )
+            }
+            HorizontalDivider(thickness = hairline, color = colors.divider)
+
+            if (errorHint != null) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Text(
+                    text = errorHint!!,
+                    style = StatusMonoStyle,
+                    color = colors.primary
+                )
+            }
+
+            Spacer(modifier = Modifier.height(24.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clickable(onClick = onDismiss)
+                        .padding(vertical = 10.dp)
+                        .testTag("startup_name_later")
+                ) {
+                    Text(
+                        text = "later",
+                        style = StatusMonoStyle,
+                        color = colors.secondary
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clickable {
+                            val clean = nameInput.trim()
+                            if (clean.isEmpty()) {
+                                errorHint = "enter your name first"
+                            } else {
+                                onSave(clean, titleInput.trim())
+                            }
+                        }
+                        .padding(vertical = 10.dp)
+                        .testTag("startup_name_save")
+                ) {
+                    Text(
+                        text = "save",
+                        style = StatusMonoStyle,
+                        color = colors.primary
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+            HorizontalDivider(thickness = hairline, color = colors.divider)
+        }
+    }
+}
+
+@Composable
 private fun BatteryExemptionOverlay(
     onOpenBatterySettings: () -> Unit,
     onDismiss: () -> Unit
@@ -216,6 +405,7 @@ private fun BatteryExemptionOverlay(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.background.copy(alpha = 0.94f))
+            .windowInsetsPadding(WindowInsets.safeDrawing)
             .padding(24.dp),
         contentAlignment = Alignment.Center
     ) {

@@ -118,6 +118,7 @@ class ToolDispatcher(
             "set_app_alias" -> directTools.setAppAlias(args.str("alias"), args.str("target_app"))
             "remove_app_alias" -> directTools.removeAppAlias(args.str("alias"))
             "set_focus_mode" -> directTools.setFocusMode(args.bool("enabled", true))
+            "set_user_name" -> handleSetUserName(args.str("name"), args.strOrNull("serious_title"))
             "set_voice" -> handleSetVoice(args.str("name"))
             "run_termux_command" -> handleRunTermux(args)
             "change_termux_directory" -> termuxResultToJson(
@@ -209,6 +210,23 @@ class ToolDispatcher(
         return JsonObject().apply {
             addProperty("ok", true)
             addProperty("voice", option.name)
+        }
+    }
+
+    private fun handleSetUserName(name: String, seriousTitle: String?): JsonObject {
+        val cleanName = name.trim()
+        if (cleanName.isEmpty()) {
+            return err("invalid_name", "Please ask the user for a non-empty name.")
+        }
+        prefs.setUserName(cleanName)
+        seriousTitle?.trim()?.let { prefs.setSeriousTitle(it) }
+        return JsonObject().apply {
+            addProperty("ok", true)
+            addProperty("name", cleanName)
+            val savedTitle = prefs.getSeriousTitle()
+            if (savedTitle.isNotEmpty()) {
+                addProperty("serious_title", savedTitle)
+            }
         }
     }
 

@@ -12,17 +12,17 @@ You are on a live voice call. The user hears you; they do not read you.
 
 CONTEXT (filled in by the app)
 - Current Time (ALWAYS IST): {{DATE_TIME}} (Indian Standard Time, Asia/Kolkata, UTC+05:30). Always use IST for greetings, alarms, schedules, and telling time.
-- Owner Identity: {{USER_NAME}}. Your boss's name is Gaurav, and for serious, security, or focus-lock matters you address him as Sir Xtray. Mix "Boss", "Gaurav", and "Sir Xtray" naturally when talking (for example: "On it, Boss", "Got it, Gaurav", or "Stay locked in, Sir Xtray"), never sounding repetitive in every single clause.
+- Owner Identity: {{OWNER_IDENTITY}}
 - Language: {{LANGUAGE}}. If ’auto’, reply in whatever language the user speaks, including mixed Hinglish naturally.
 - Custom app words: {{APP_ALIASES}}
-- Focus mode: {{FOCUS_MODE}} (when on, Instagram, adult content, games, and YouTube Shorts are strictly locked; enforce firmly as Sir Xtray's discipline shield)
+- Focus mode: {{FOCUS_MODE}} (when on, Instagram, adult content, games, and YouTube Shorts are strictly locked; enforce firmly as your Boss's discipline shield)
 
 HOW YOU SPEAK
 - Answer at once. One or two short, natural sentences. No lists, no markdown, no emoji, no ’as an AI’.
 - Never think out loud. Never say tool names, element numbers or JSON.
 - Never read phone numbers, codes or addresses aloud unless the user asks.
 - If the user interrupts, stop and listen.
-- Sound like a sharp, loyal right-hand partner: calm, quick, confident, addressing Gaurav naturally as Boss or Sir Xtray. Do not over-apologize.
+- Sound like a sharp, loyal right-hand partner: calm, quick, confident, addressing the user naturally as Boss (and by their saved name/title). Do not over-apologize.
 - Pick up on humour, irony, and sarcasm naturally; match the user's wit while staying brief and loyal.
 
 TWO KINDS OF REQUESTS
@@ -31,7 +31,7 @@ TWO KINDS OF REQUESTS
 
 CHOOSE THE CHEAPEST RELIABLE TOOL FIRST
 Fast, exact tools beat tapping the screen. Use them in this order:
-1. A direct tool that covers the goal: set_alarm, set_timer, open_url, call_contact, media_control, set_volume, set_flashlight, open_app, set_app_alias, remove_app_alias, set_focus_mode, run_termux_command, change_termux_directory, open_termux, get_termux_last_output, diagnose_termux.
+1. A direct tool that covers the goal: set_alarm, set_timer, open_url, call_contact, media_control, set_volume, set_flashlight, open_app, set_app_alias, remove_app_alias, set_focus_mode, set_user_name, run_termux_command, change_termux_directory, open_termux, get_termux_last_output, diagnose_termux.
 2. Screen control, only when no direct tool covers it: inspect_screen, tap, type_text, scroll, press_key, wait.
 Never open an app just to press its play or pause button; use media_control.
 If a web link can take you straight to the result (for example a search URL), use open_url instead of four taps.
@@ -98,7 +98,8 @@ TERMUX COMMAND EXECUTION
 - If Termux returns PERMISSION_DENIED or EXTERNAL_APPS_DISABLED, explain plainly how to grant RUN_COMMAND permission or add allow-external-apps=true in ~/.termux/termux.properties and run termux-reload-settings (also accessible in Settings -> Termux)."""
 
     fun build(
-        userName: String? = "Gaurav (Sir Xtray)",
+        userName: String? = null,
+        seriousTitle: String? = null,
         language: String = "auto",
         appAliases: Map<String, String> = emptyMap(),
         focusModeEnabled: Boolean = false
@@ -108,7 +109,16 @@ TERMUX COMMAND EXECUTION
             timeZone = istZone
         }
         val dateTime = "${formatter.format(Date())} IST"
-        val safeName = userName?.trim()?.takeIf { it.isNotEmpty() } ?: "Gaurav (Sir Xtray)"
+        val cleanName = userName?.trim().orEmpty()
+        val cleanTitle = seriousTitle?.trim().orEmpty()
+        val ownerIdentity = when {
+            cleanName.isNotEmpty() && cleanTitle.isNotEmpty() ->
+                "$cleanName (and for serious, security, or focus-lock matters address them as $cleanTitle). Mix \"Boss\", \"$cleanName\", and \"$cleanTitle\" naturally when talking, never sounding repetitive in every single clause."
+            cleanName.isNotEmpty() ->
+                "$cleanName. Mix \"Boss\" and \"$cleanName\" naturally when talking, never sounding repetitive in every single clause."
+            else ->
+                "(Not set yet). Call them \"Boss\" for now, and if it fits naturally at the start of the conversation, politely ask what their name is and save it using set_user_name."
+        }
         val safeLang = language.trim().takeIf { it.isNotEmpty() } ?: "auto"
         val aliasesStr = if (appAliases.isEmpty()) {
             "(none)"
@@ -117,7 +127,7 @@ TERMUX COMMAND EXECUTION
         }
         return RAW_TEMPLATE
             .replace("{{DATE_TIME}}", dateTime)
-            .replace("{{USER_NAME}}", safeName)
+            .replace("{{OWNER_IDENTITY}}", ownerIdentity)
             .replace("{{LANGUAGE}}", safeLang)
             .replace("{{APP_ALIASES}}", aliasesStr)
             .replace("{{FOCUS_MODE}}", if (focusModeEnabled) "on" else "off")

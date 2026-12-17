@@ -595,7 +595,7 @@ fun VoiceAuthView(
         )
         Spacer(modifier = Modifier.height(10.dp))
         Text(
-            text = "Tap record and say \"Hey Jarvis\" naturally each time. Jarvis auto-adapts to Gaurav's voice over time, falls back to PIN in noisy rooms, and warns intruders in Hinglish & Mandarin.",
+            text = "Tap record and say \"Hey Jarvis\" naturally each time. Jarvis auto-adapts to your voice over time, falls back to PIN in noisy rooms, and warns intruders in Hinglish & Mandarin.",
             style = TextStyle(
                 fontFamily = FontFamily.SansSerif,
                 fontWeight = FontWeight.Light,
@@ -954,6 +954,155 @@ fun FocusModeView(
                 tag = "focus_enable_accessibility",
                 color = colors.primary,
                 onClick = onOpenAccessibilityExplainer
+            )
+        }
+    }
+}
+
+@Composable
+fun UserNameEntryView(
+    initialName: String,
+    initialTitle: String,
+    onSave: (String, String) -> Unit,
+    onCancel: () -> Unit
+) {
+    BackHandler(onBack = onCancel)
+
+    val colors = JarvisTheme.colors
+    val hairline = with(LocalDensity.current) { 1.toDp() }
+
+    var nameInput by remember { mutableStateOf(initialName) }
+    var titleInput by remember { mutableStateOf(initialTitle) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.background)
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .padding(horizontal = 24.dp, vertical = 16.dp)
+            .widthIn(max = 600.dp)
+    ) {
+        SettingsSubHeader(title = "your name", onBack = onCancel)
+        Spacer(modifier = Modifier.height(32.dp))
+
+        Text(
+            text = "jarvis mixes your name with 'boss' in speech and uses your title in focus or security alerts",
+            style = StatusMonoStyle,
+            color = colors.secondary
+        )
+        Spacer(modifier = Modifier.height(24.dp))
+
+        Text(
+            text = "preferred name",
+            style = StatusMonoStyle,
+            color = colors.secondary
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 12.dp)
+        ) {
+            if (nameInput.isEmpty()) {
+                Text(
+                    text = "enter your name",
+                    style = TextStyle(
+                        fontFamily = FontFamily.SansSerif,
+                        fontWeight = FontWeight.Light,
+                        fontSize = 15.sp,
+                        color = colors.secondary
+                    )
+                )
+            }
+            BasicTextField(
+                value = nameInput,
+                onValueChange = { nameInput = it.take(40) },
+                singleLine = true,
+                cursorBrush = SolidColor(colors.primary),
+                textStyle = TextStyle(
+                    fontFamily = FontFamily.SansSerif,
+                    fontWeight = FontWeight.Light,
+                    fontSize = 17.sp,
+                    color = colors.primary
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("user_name_input")
+            )
+        }
+        HorizontalDivider(thickness = hairline, color = colors.divider)
+
+        Spacer(modifier = Modifier.height(24.dp))
+        Text(
+            text = "serious / focus title (optional)",
+            style = StatusMonoStyle,
+            color = colors.secondary
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 12.dp)
+        ) {
+            if (titleInput.isEmpty()) {
+                Text(
+                    text = "e.g. Sir or Commander",
+                    style = TextStyle(
+                        fontFamily = FontFamily.SansSerif,
+                        fontWeight = FontWeight.Light,
+                        fontSize = 15.sp,
+                        color = colors.secondary
+                    )
+                )
+            }
+            BasicTextField(
+                value = titleInput,
+                onValueChange = { titleInput = it.take(40) },
+                singleLine = true,
+                cursorBrush = SolidColor(colors.primary),
+                textStyle = TextStyle(
+                    fontFamily = FontFamily.SansSerif,
+                    fontWeight = FontWeight.Light,
+                    fontSize = 17.sp,
+                    color = colors.primary
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("user_title_input")
+            )
+        }
+        HorizontalDivider(thickness = hairline, color = colors.divider)
+
+        Spacer(modifier = Modifier.height(16.dp))
+        MonoActionText(
+            label = "clear",
+            tag = "user_name_clear",
+            color = colors.secondary,
+            onClick = {
+                nameInput = ""
+                titleInput = ""
+            }
+        )
+
+        Spacer(modifier = Modifier.weight(1f))
+        HorizontalDivider(thickness = hairline, color = colors.divider)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            MonoActionText(
+                label = "cancel",
+                tag = "user_name_cancel",
+                color = colors.secondary,
+                onClick = onCancel
+            )
+            MonoActionText(
+                label = "save",
+                tag = "user_name_save",
+                color = colors.primary,
+                onClick = { onSave(nameInput.trim(), titleInput.trim()) }
             )
         }
     }

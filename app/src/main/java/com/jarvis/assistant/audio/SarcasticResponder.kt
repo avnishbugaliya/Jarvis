@@ -87,13 +87,23 @@ class SarcasticResponder(context: Context) {
      * warning synchronously (up to 11s) while holding mic mutex so WakeWordEngine
      * does not re-trigger on Jarvis's own voice.
      */
-    fun speakRejectionSync(): String {
+    fun speakRejectionSync(ownerName: String = "", seriousTitle: String = ""): String {
         val line = nextLine()
+        val displayOwner = ownerName.trim().ifEmpty { "my" }
+        val displayBossTitle = seriousTitle.trim().ifEmpty { ownerName.trim().ifEmpty { "Boss" } }
+        val ownerBossPhrase = if (ownerName.trim().isNotEmpty()) "${ownerName.trim()} Boss" else "mere Boss"
+        fun resolveText(raw: String): String = raw
+            .replace("{{OWNER_BOSS}}", ownerBossPhrase)
+            .replace("{{SERIOUS_TITLE}}", displayBossTitle)
+            .replace("{{OWNER_NAME}}", if (displayOwner == "my") "mere Boss" else displayOwner)
+
+        val resolvedFallback = resolveText(line.englishFallbackText)
+        val resolvedMeaning = resolveText(line.meaningAndThreatText)
         runCatching { readyLatch.await(1800, TimeUnit.MILLISECONDS) }
 
         val engine = tts
         if (!initialized || engine == null) {
-            return line.englishFallbackText
+            return resolvedFallback
         }
 
         val am = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -125,7 +135,7 @@ class SarcasticResponder(context: Context) {
             Thread.sleep(160L)
             speakSingleSegmentSync(
                 engine = engine,
-                text = line.meaningAndThreatText,
+                text = resolvedMeaning,
                 locale = preferredEnglishLocale,
                 pitch = 0.88f,
                 rate = 0.96f,
@@ -134,7 +144,7 @@ class SarcasticResponder(context: Context) {
         } else {
             speakSingleSegmentSync(
                 engine = engine,
-                text = line.englishFallbackText,
+                text = resolvedFallback,
                 locale = preferredEnglishLocale,
                 pitch = 0.88f,
                 rate = 0.96f,
@@ -144,7 +154,7 @@ class SarcasticResponder(context: Context) {
 
         Thread.sleep(220L)
         runCatching { am.abandonAudioFocusRequest(focusReq) }
-        return line.englishFallbackText
+        return resolvedFallback
     }
 
     private fun speakSingleSegmentSync(
@@ -218,38 +228,38 @@ class SarcasticResponder(context: Context) {
             ScaryWarningLine(
                 foreignLocale = Locale.SIMPLIFIED_CHINESE,
                 foreignText = "我知道你不是我的老板。给我闭嘴，立刻放下手机。",
-                meaningAndThreatText = "Meaning in English and Hinglish: I know you are not my Boss, so keep quiet and put the phone down. Suno, mujhe pata hai tum Gaurav Boss nahi ho. Chup chaap door raho.",
-                englishFallbackText = "Wo zhidao ni bu shi wo de laoban, bi zui. English aur Hinglish mein matlab: I know you are not my Boss, so keep quiet. Suno, mujhe pata hai tum mere Boss nahi ho, chup chaap phone neeche rakho."
+                meaningAndThreatText = "Meaning in English and Hinglish: I know you are not my Boss, so keep quiet and put the phone down. Suno, mujhe pata hai tum {{OWNER_BOSS}} nahi ho. Chup chaap door raho.",
+                englishFallbackText = "Wo zhidao ni bu shi wo de laoban, bi zui. English aur Hinglish mein matlab: I know you are not my Boss, so keep quiet. Suno, mujhe pata hai tum {{OWNER_BOSS}} nahi ho, chup chaap phone neeche rakho."
             ),
             ScaryWarningLine(
                 foreignLocale = Locale.SIMPLIFIED_CHINESE,
                 foreignText = "警告。你的声音没有权限。闭嘴，不要碰我的老板的手机。",
-                meaningAndThreatText = "Translation: Warning, your voice has zero clearance, shut up and don't touch my Boss's phone. Sir Xtray ke system se chhed chhaad karna bhaari padega. Keep quiet.",
-                englishFallbackText = "Jinggao, bi zui. Iska matlab hai: Warning, I know you are not my Boss, so keep quiet. Sir Xtray ke bina is phone ko haath bhi mat lagana, chup chaap peeche hato."
+                meaningAndThreatText = "Translation: Warning, your voice has zero clearance, shut up and don't touch my Boss's phone. {{SERIOUS_TITLE}} ke system se chhed chhaad karna bhaari padega. Keep quiet.",
+                englishFallbackText = "Jinggao, bi zui. Iska matlab hai: Warning, I know you are not my Boss, so keep quiet. {{SERIOUS_TITLE}} ke bina is phone ko haath bhi mat lagana, chup chaap peeche hato."
             ),
             ScaryWarningLine(
                 foreignLocale = Locale.SIMPLIFIED_CHINESE,
                 foreignText = "别装了。你不是我的老板。保持安静，我在看着你。",
-                meaningAndThreatText = "Meaning: Stop pretending, you are not my Boss, keep quiet, I am watching you. Nakli aawaz nikalna band karo, Gaurav Boss ko alert ja chuka hai. Bilkul chup raho.",
-                englishFallbackText = "Bie zhuang le, wo zai kan zhe ni. Hinglish aur English mein matlab: I am watching you. I know you are not my Boss, so keep quiet, Gaurav Boss ke aane se pehle nikal jao."
+                meaningAndThreatText = "Meaning: Stop pretending, you are not my Boss, keep quiet, I am watching you. Nakli aawaz nikalna band karo, {{OWNER_BOSS}} ko alert ja chuka hai. Bilkul chup raho.",
+                englishFallbackText = "Bie zhuang le, wo zai kan zhe ni. Hinglish aur English mein matlab: I am watching you. I know you are not my Boss, so keep quiet, {{OWNER_BOSS}} ke aane se pehle nikal jao."
             ),
             ScaryWarningLine(
                 foreignLocale = Locale.SIMPLIFIED_CHINESE,
                 foreignText = "声音验证失败。不要再说话，否则系统将被锁定。",
                 meaningAndThreatText = "English and Hinglish meaning: Voice verification failed, stop talking or the system locks down. Mujhe pata hai tum mere Boss nahi ho, toh apni aawaz band rakho aur door hato.",
-                englishFallbackText = "Shengyin yanzheng shibai, bu yao shuo hua. Meaning: Voice check failed, I know you are not my Boss, so keep quiet. Ek aur shabd bola toh Boss Sir Xtray ko seedha recording bhej dunga."
+                englishFallbackText = "Shengyin yanzheng shibai, bu yao shuo hua. Meaning: Voice check failed, I know you are not my Boss, so keep quiet. Ek aur shabd bola toh Boss {{SERIOUS_TITLE}} ko seedha recording bhej dunga."
             ),
             ScaryWarningLine(
                 foreignLocale = Locale.JAPANESE,
                 foreignText = "お前は私のボスではない。黙れ。",
-                meaningAndThreatText = "Japanese meaning: You are not my Boss, keep quiet. Suno, na tum Gaurav ho aur na mere Boss. Chup chaap yahan se niklo aur dobara mat bolna.",
-                englishFallbackText = "Omae wa watashi no bosu dewa nai, damare. English aur Hinglish mein matlab: I know you are not my Boss, so keep quiet. Gaurav Boss ka phone hai yeh, door raho."
+                meaningAndThreatText = "Japanese meaning: You are not my Boss, keep quiet. Suno, na tum {{OWNER_NAME}} ho aur na mere Boss. Chup chaap yahan se niklo aur dobara mat bolna.",
+                englishFallbackText = "Omae wa watashi no bosu dewa nai, damare. English aur Hinglish mein matlab: I know you are not my Boss, so keep quiet. {{OWNER_BOSS}} ka phone hai yeh, door raho."
             ),
             ScaryWarningLine(
                 foreignLocale = Locale.SIMPLIFIED_CHINESE,
                 foreignText = "不要碰这里。你没有权限。闭嘴。",
-                meaningAndThreatText = "Meaning: Don't touch this, you have no permission, keep quiet. Dekho, main sirf apne Boss Sir Xtray ki sunta hoon. Tumhari aawaz fake hai, ab bilkul chup raho.",
-                englishFallbackText = "Bu yao peng zheli, bi zui. Matlab: I know you are not my Boss, so keep quiet. Sirf Boss Gaurav hi mujhe chala sakte hain, apna munh band rakho."
+                meaningAndThreatText = "Meaning: Don't touch this, you have no permission, keep quiet. Dekho, main sirf apne Boss {{SERIOUS_TITLE}} ki sunta hoon. Tumhari aawaz fake hai, ab bilkul chup raho.",
+                englishFallbackText = "Bu yao peng zheli, bi zui. Matlab: I know you are not my Boss, so keep quiet. Sirf {{OWNER_BOSS}} hi mujhe chala sakte hain, apna munh band rakho."
             )
         )
     }
